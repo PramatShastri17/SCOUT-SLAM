@@ -174,9 +174,9 @@ Update the intrinsic parameters to match your dataset.
 python run.py {Path_to_your_config}
 ```
 
-
-## Evaluation
-
+ ## Evaluation
+ TBD
+<!--
 ### Camera poses
 The camera trajectories will be automatically evaluated after each run of WildGS-SLAM (if GT pose is provided). Statistics of the results are summarized in ```{save_dir}/traj/metrics_full_traj.txt```. The estimated camera poses are saved in ```{save_dir}/traj/est_poses_full.txt``` following the [TUM format](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats).
 
@@ -189,7 +189,7 @@ python scripts_run/summarize_pose_eval.py
 Only support for Wild-SLAM Mocap dataset.
 ```bash
 python eval_map/nvs_wild_slam.py
-```
+``` -->
 
 ## Acknowledgement
 We adapted some codes from some awesome repositories including [MonoGS](https://github.com/muskie82/MonoGS), [DROID-SLAM](https://github.com/princeton-vl/DROID-SLAM), [Splat-SLAM](https://github.com/google-research/Splat-SLAM), [GIORIE-SLAM](https://github.com/zhangganlin/GlORIE-SLAM), [nerf-on-the-go](https://github.com/cvg/nerf-on-the-go) and [Metric3D V2](https://github.com/YvanYin/Metric3D). Thanks for making codes publicly available. 
@@ -198,13 +198,13 @@ We adapted some codes from some awesome repositories including [MonoGS](https://
 
 If you find our code or paper useful, please cite
 ```bibtex
-@inproceedings{Zheng2025WildGS,
-  author={Zheng, Jianhao and Zhu, Zihan and Bieri, Valentin and Pollefeys, Marc and Peng, Songyou and Armeni Iro},
-  title     = {WildGS-SLAM: Monocular Gaussian Splatting SLAM in Dynamic Environments},
-  booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
-  year      = {2025}
+@article{karthik2026scout,
+  title={SCOUT-SLAM: Structurally-Coupled Dual Uncertainty-Aware 3DGS SLAM in the Wild},
+  author={Karthik, Kumaran and Jois, Pramat Shastri and Sundaram, Suresh},
+  journal={arXiv preprint arXiv:2609.14634},
+  year={2026}
 }
 ```
 
 ## Contact
-Contact [Jianhao Zheng](mailto:jianhao@stanford.edu) for questions, comments and reporting bugs.
+TBD
