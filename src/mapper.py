@@ -386,7 +386,7 @@ class Mapper(object):
             "octree_mapping_iters", mapping_config.get("octree_mapping_iters", 15)
         )
         self.octree_final_iters = oct_cfg.get(
-            "octree_final_iters", mapping_config.get("octree_final_iters", 100)
+            "octree_final_iters", mapping_config.get("final_refine_iters", 20000)
         )
 
     def _render(self, viewpoint: Camera, render_features: bool = False):
@@ -448,24 +448,23 @@ class Mapper(object):
         if not self.uncertainty_aware:
             return torch.ones(target_shape, dtype=torch.float32, device=self.device)
 
+        if self._munet_trained and viewpoint.features is not None:
+            with getattr(self.video, "uncer_lock", Lock()):
+                u_map, _ = self.uncer_network(viewpoint.features.to(self.device))
+            train_frac = self.config["mapping"]["uncertainty_params"].get("train_frac_fix", 0.3)
+            data_rate = 1.0 + map_utils.compute_bias_factor(train_frac, 0.8)
+            u_proc = torch.clamp(u_map, min=0.1) + 1e-3
+            u_adj = (u_proc - 0.1) * data_rate + 0.1
+            u_map_resized = map_utils.resample_tensor_to_shape(u_adj, target_shape)
+            return torch.clamp(0.5 / (u_map_resized ** 2), 0.0, 1.0)
+
         uncer_inv = getattr(self.video, "uncertainties_inv", None)
         if uncer_inv is not None:
             w_track_raw = uncer_inv[video_idx].to(self.device).float()
-            w_track = torch.clamp(
+            return torch.clamp(
                 map_utils.resample_tensor_to_shape(w_track_raw, target_shape), 0.0, 1.0
             )
-        else:
-            w_track = torch.ones(target_shape, dtype=torch.float32, device=self.device)
-
-        if not self._munet_trained or viewpoint.features is None:
-            return w_track
-
-        with getattr(self.video, "uncer_lock", Lock()):
-            u_map, _ = self.uncer_network(viewpoint.features.to(self.device))
-        u_proc = torch.clamp(u_map, min=0.1) + 1e-3
-        u_map_resized = map_utils.resample_tensor_to_shape(u_proc, target_shape)
-        w_map = torch.clamp(0.5 / (u_map_resized ** 2), 0.0, 1.0)
-        return torch.minimum(w_track, w_map)
+        return torch.ones(target_shape, dtype=torch.float32, device=self.device)
 
     def _get_viewpoint(self, video_idx: int, frame_idx: int) -> Tuple[Camera, bool]:
         """
@@ -1044,6 +1043,16 @@ class Mapper(object):
                 iters=self.octree_init_iters,
                 initialization=True,
             )
+            # Backfill any static surfaces in warmup keyframes using the newly trained MUNet
+            if self.uncertainty_aware and self._munet_trained:
+                for video_idx in self.current_window:
+                    vp = self.cameras[video_idx]
+                    if vp.features is None:
+                        continue
+                    w_static = self._compute_static_weight(video_idx, vp)
+                    feat_16 = self.gaussians.project_features(vp.features)
+                    c2w = self._viewpoint_c2w(vp)
+                    self.gaussians.fuse_keyframe(vp, video_idx, c2w, w_static, feat_16)
             self.current_window = self.current_window[-self.window_size :]
             self._update_occ_aware_visibility(self.current_window)
             self.printer.print("Initialized octree map", FontColor.MAPPER)
@@ -1306,6 +1315,7 @@ class Mapper(object):
         iters: int = 15,
         initialization: bool = False,
         uniform_all: bool = False,
+        final_refine: bool = False,
     ):
         viewpoint_stack, viewpoint_kf_idx_stack = [], []
         for kf_idx, viewpoint in self.cameras.items():
@@ -1345,23 +1355,47 @@ class Mapper(object):
             )
             prob /= prob.sum()
 
+        xyz_anchor = None
+        cached_weights_map = {}
+        if final_refine:
+            xyz_anchor = self.gaussians.get_xyz.detach().clone()
+            if self.uncertainty_aware:
+                train_frac = self.config["mapping"]["uncertainty_params"].get("train_frac_fix", 0.3)
+                data_rate = 1.0 + map_utils.compute_bias_factor(train_frac, 0.8)
+                with torch.no_grad():
+                    for vp, kf_i in zip(viewpoint_stack, viewpoint_kf_idx_stack):
+                        if vp.features is None:
+                            continue
+                        u_m, _ = self.uncer_network(vp.features.to(self.device))
+                        u_p = torch.clamp(u_m, min=0.1) + 1e-3
+                        u_res = map_utils.resample_tensor_to_shape(
+                            u_p, (vp.image_height, vp.image_width)
+                        )
+                        u_res = (u_res - 0.1) * data_rate + 0.1
+                        raw_w = torch.clamp(0.5 / (u_res.unsqueeze(0) ** 2), max=1.0)
+                        w_clean = torch.where(raw_w < 0.1, torch.zeros_like(raw_w), raw_w)
+                        cached_weights_map[kf_i] = w_clean.to(dtype=torch.float16)
+
         iterator = tqdm(range(iters)) if (uniform_all and iters >= 50) else range(iters)
         for cur_iter in iterator:
             self.iteration_count += 1
+            if final_refine and iters > 1:
+                self.gaussians.update_learning_rate(cur_iter / float(iters - 1))
 
             if self.gaussians.optimizer is not None:
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
             if self.keyframe_optimizers is not None and not initialization:
                 self.keyframe_optimizers.zero_grad(set_to_none=True)
-            if self.uncertainty_aware:
+            if self.uncertainty_aware and not final_refine:
                 self.uncer_optimizer.zero_grad(set_to_none=True)
 
             cam_idx = int(np.random.choice(n_total, p=prob))
             viewpoint = viewpoint_stack[cam_idx]
             kf_idx = viewpoint_kf_idx_stack[cam_idx]
 
-            render_pkg = self._render(viewpoint, render_features=self.uncertainty_aware)
-            if self.uncertainty_aware and viewpoint.features is not None:
+            need_feat_render = self.uncertainty_aware and not final_refine
+            render_pkg = self._render(viewpoint, render_features=need_feat_render)
+            if need_feat_render and viewpoint.features is not None:
                 feat_16 = self.gaussians.project_features(viewpoint.features)
             else:
                 feat_16 = None
@@ -1374,10 +1408,13 @@ class Mapper(object):
                 self.uncer_network if self.uncertainty_aware else None,
                 initialization=initialization,
                 polish_rgb=True,
+                freeze_uncertainty=final_refine,
+                cached_weights=cached_weights_map.get(kf_idx) if final_refine else None,
+                cached_ref_depth=self.depth_dict.get(kf_idx) if final_refine else None,
             )
 
-            # DINO variance regularization every 5th iter
-            if self.uncertainty_aware and (cur_iter % 5 == 0):
+            # DINO variance regularization every 5th iter (online mapping only; MUNet is frozen in final_refine)
+            if self.uncertainty_aware and (not final_refine) and (cur_iter % 5 == 0):
                 stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
                 reg_mult = self.config["mapping"]["uncertainty_params"]["reg_mult"]
                 reg_feats = [
@@ -1410,15 +1447,22 @@ class Mapper(object):
                 with torch.no_grad():
                     if self.gaussians.optimizer is not None:
                         self.gaussians.optimizer.step()
-                        self.gaussians.clamp_params()
+                        self.gaussians.clamp_params(
+                            xyz_anchor=xyz_anchor, refine_mode=final_refine
+                        )
                         self.gaussians.optimizer.zero_grad(set_to_none=True)
                     if self.keyframe_optimizers is not None and not initialization:
                         self.keyframe_optimizers.step()
                         self.keyframe_optimizers.zero_grad(set_to_none=True)
-                    self._step_uncer_optimizer()
+                    if not final_refine:
+                        self._step_uncer_optimizer()
 
             self.frame_count_log[kf_idx] = self.frame_count_log.get(kf_idx, 0) + 1
+            if final_refine and self.config.get("gui", False) and (cur_iter + 1) % 2500 == 0:
+                self._send_to_gui(cur_idx)
 
+        del cached_weights_map
+        del xyz_anchor
         self.gaussians.sync_local_from_world()
 
         if (
@@ -1630,16 +1674,38 @@ class Mapper(object):
         self._update_keyframes_from_frontend()
 
         if self.use_octree:
-            self.gaussians._refresh_optimizer()
             all_valid_kfs = [
                 kf_idx for kf_idx in self.cameras.keys() if self.is_kf.get(kf_idx, False)
             ]
+            # Backfill any missed early static surfaces & carve residual ghosts using Final-BA poses + converged MUNet
+            if self.uncertainty_aware and self._munet_trained:
+                for kf_idx in all_valid_kfs:
+                    vp = self.cameras[kf_idx]
+                    w_static = self._compute_static_weight(kf_idx, vp)
+                    if vp.features is not None:
+                        feat_16 = self.gaussians.project_features(vp.features)
+                    else:
+                        feat_16 = torch.zeros(
+                            (
+                                max(1, vp.image_height // 14),
+                                max(1, vp.image_width // 14),
+                                16,
+                            ),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                    c2w = self._viewpoint_c2w(vp)
+                    self.gaussians.fuse_keyframe(vp, kf_idx, c2w, w_static, feat_16)
+
+            self.gaussians._refresh_optimizer()
             self._rebuild_keyframe_optimizers(all_valid_kfs)
+            refine_iters = int(iters) if iters is not None else int(self.octree_final_iters)
             self.map_opt_octree(
                 self.current_window,
-                iters=self.octree_final_iters,
+                iters=refine_iters,
                 initialization=False,
                 uniform_all=True,
+                final_refine=True,
             )
             if self.vis_uncertainty_online:
                 self._vis_uncertainty_mask_all(is_final=True)

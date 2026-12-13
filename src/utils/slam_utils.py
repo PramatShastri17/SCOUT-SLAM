@@ -276,6 +276,9 @@ def get_loss_octree_mapping(
     uncertainty_network: Optional[Module],
     initialization: bool = False,
     polish_rgb: bool = True,
+    freeze_uncertainty: bool = False,
+    cached_weights: Optional[Tensor] = None,
+    cached_ref_depth: Optional[Tensor] = None,
 ) -> Tuple[Optional[Tensor], Tensor]:
     """Compute octree mapping loss using pure textbook NLL on 3D feature + asymmetric free-space residuals."""
     raw_render = render_pkg["render"]
@@ -300,7 +303,7 @@ def get_loss_octree_mapping(
     u_proc: Optional[Tensor] = None
     total_loss: Optional[Tensor] = None
 
-    if uncertainty_active:
+    if uncertainty_active and not freeze_uncertainty:
         u_map, _ = uncertainty_network(viewpoint.features.to(device))
         u_proc = torch.clamp(u_map, min=0.1) + 1e-3
 
@@ -366,7 +369,14 @@ def get_loss_octree_mapping(
             rgb_loss = l1_rgb
 
         weights = None
-        if uncertainty_active and u_proc is not None:
+        if cached_weights is not None:
+            weights = cached_weights.to(device=device, dtype=torch.float32)
+            rgb_loss = weights * rgb_loss
+        elif uncertainty_active:
+            if u_proc is None:
+                with torch.no_grad():
+                    u_map, _ = uncertainty_network(viewpoint.features.to(device))
+                    u_proc = torch.clamp(u_map, min=0.1) + 1e-3
             train_frac = uncer_cfg.get("train_frac_fix", 0.3)
             data_rate = 1.0 + map_utils.compute_bias_factor(train_frac, 0.8)
             u_resized = map_utils.resample_tensor_to_shape(u_proc.detach(), (h, w))
@@ -377,9 +387,12 @@ def get_loss_octree_mapping(
             )
             rgb_loss = weights * rgb_loss
 
-        # Jointly polish 3D surface geometry & opacity against valid static depth
+        # Jointly polish 3D surface geometry & opacity strictly on occupied static pixels
         rendered_depth = render_pkg["depth"]
-        ref_d = torch.as_tensor(viewpoint.depth, dtype=torch.float32, device=device)
+        if cached_ref_depth is not None:
+            ref_d = cached_ref_depth.to(device=device, dtype=torch.float32)
+        else:
+            ref_d = torch.as_tensor(viewpoint.depth, dtype=torch.float32, device=device)
         if ref_d.ndim == 2:
             ref_d = ref_d.unsqueeze(0)
         if ref_d.shape != rendered_depth.shape:
@@ -387,13 +400,13 @@ def get_loss_octree_mapping(
                 ref_d.unsqueeze(0), size=rendered_depth.shape[-2:], mode="nearest"
             ).squeeze(0)
         far_d = oct_cfg.get("far_depth", 80.0)
-        d_mask = (ref_d > 0.05) & (ref_d <= far_d)
+        valid_op = render_pkg["opacity"].detach() > 0.25
+        d_mask = (ref_d > 0.05) & (ref_d <= far_d) & valid_op
         l1_depth = torch.abs(rendered_depth * d_mask - ref_d * d_mask)
         if weights is not None:
-            fg_mask = ref_d < (rendered_depth.detach() + 0.5)
-            l1_depth = torch.where(fg_mask, weights * l1_depth, l1_depth)
+            l1_depth = weights * l1_depth
 
-        alpha = config["Training"].get("alpha", 0.8)
+        alpha = max(float(config["Training"].get("alpha", 0.85)), 0.80)
         polish_term = (
             alpha * rgb_loss.mean() + (1.0 - alpha) * l1_depth.mean()
             if config.get("use_metric_depth", True)

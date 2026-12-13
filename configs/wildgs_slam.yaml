@@ -22,15 +22,15 @@ mapping:
   octree_params:
     base_voxel_size: 0.02
     num_levels: 9
-    max_anchors: 150000
+    max_anchors: 600000
     far_depth: 80.0
     insert_thresh: 0.25
     free_space_mult: 0.5
     pixel_stride: 1
     rgb_lr: 0.005
-    octree_init_iters: 40
-    octree_mapping_iters: 25
-    octree_final_iters: 100
+    octree_init_iters: 50
+    octree_mapping_iters: 30
+    octree_final_iters: 20000
   Training:
     ssim_loss: True # use SSIM in mapping (online and refinement)
     alpha: 0.5 # weight (between 0 and 1) of the rgb loss compared to depth loss
@@ -116,7 +116,7 @@ tracking:
     window: 25             # local ba window size
     radius: 2              # build edges within local window [i-radius, i]
     nms: 1                 # r_local in GO-SLAM paper
-    max_factors: 75        # maximum number of edges in local ba
+    max_factors: 60        # maximum number of edges in local ba (trimmed from 75 to save ~1.3 GiB CorrBlock VRAM)
   backend:
     final_ba: True # whether to enable final global bundle adjustment in the end
     ba_freq: 20    # do online bundle adjustment every X keyframes
@@ -136,10 +136,10 @@ tracking:
   uncertainty_params:
     activate: True
     sce_stride: 2
-    use_occlusion_check: False    # NEW: Toggle the occlusion check on/off
-    occlusion_thresh: 1.20       # NEW: 15% depth tolerance
+    use_occlusion_check: True
+    occlusion_thresh: 1.20
     lora_lr: 5.0e-4   # Fast 1-step per-KF adaptation on top of fresh MUNet snapshot
-    lora_wd: 0.10
+    lora_wd: 0.25
     lora_rank: 8
     lora_alpha: 8.0
     freeze_base: True
@@ -166,10 +166,11 @@ cam:
 
 mono_prior:
   # Metric depth model, supports:
-  #     Depth Anything 3: da3metric_large (recommended, includes sky mask), da3nested_giant_large
+  #     Depth Anything V2 Metric (ViT-Base auto-downloaded from HF, low VRAM):
+  #       dpt2_vitb_hypersim_20 (indoor) / dpt2_vitb_vkitti_80 (outdoor) [or vits / vitl, or aliases da_vitb_indoor / da_vitb_outdoor]
+  #     Depth Anything 3: da3metric_large (metric, includes sky mask), da3nested_giant_large, da3_base (relative)
   #     Metric3D v2:      metric3d_vit_small, metric3d_vit_large, metric3d_vit_giant2
-  #     Depth Anything 2: dpt2_{vits,vitb,vitl}_{hypersim,vkitti}_{20,80}
-  depth: 'metric3d_vit_large'
+  depth: 'dpt2_vitb_hypersim_20'
 
   # Available options: {dinov2_reg_small_fine, dinov2_small_fine} from fit3d, and {dinov2_vits14, dinov2_vits14_reg}
   feature_extractor: 'dinov2_reg_small_fine' 

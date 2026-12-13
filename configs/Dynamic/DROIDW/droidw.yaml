@@ -28,11 +28,14 @@ tracking:
     use_mapper_only_for_filler: False
     use_interpolation_for_filler: True
 
+mono_prior:
+  depth: 'dpt2_vitb_vkitti_80'
+
 mapping:
   use_octree: True
   online_plotting: False # Turn off to save disk I/O and rendering time
   octree_params:
-    max_anchors: 200000
+    max_anchors: 600000
     far_depth: 100.0
   Training:
     alpha: 0.8 # Increase this value to make rendering loss weighs more on rgb rather than depth

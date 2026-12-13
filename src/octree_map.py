@@ -67,20 +67,20 @@ class OctreeFeatureMap:
         oct_cfg = self.config.get("mapping", {}).get("octree_params", {})
         self.base_voxel_size = float(oct_cfg.get("base_voxel_size", 0.02))
         self.num_levels = min(int(oct_cfg.get("num_levels", 9)), 16)
-        self.max_anchors = int(oct_cfg.get("max_anchors", 150000))
+        self.max_anchors = int(oct_cfg.get("max_anchors", 600000))
         self.far_depth = float(oct_cfg.get("far_depth", 80.0))
         self.insert_thresh = float(oct_cfg.get("insert_thresh", 0.25))
         self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 1.20))
-        self.free_log_odds = float(oct_cfg.get("free_log_odds", 0.25))
+        self.free_log_odds = float(oct_cfg.get("free_log_odds", 0.65))
         self.evict_log_odds = float(oct_cfg.get("evict_log_odds", -1.5))
         self.min_log_odds = float(oct_cfg.get("min_log_odds", -2.0))
         self.max_log_odds = float(oct_cfg.get("max_log_odds", 4.0))
         self.pixel_stride = max(1, int(oct_cfg.get("pixel_stride", 1)))
         self.rgb_lr = float(oct_cfg.get("rgb_lr", 0.005))
-        self.xyz_lr = float(oct_cfg.get("xyz_lr", 0.0002))
-        self.scale_lr = float(oct_cfg.get("scale_lr", 0.002))
+        self.xyz_lr = float(oct_cfg.get("xyz_lr", 0.00015))
+        self.scale_lr = float(oct_cfg.get("scale_lr", 0.0015))
         self.rot_lr = float(oct_cfg.get("rot_lr", 0.001))
-        self.opacity_lr = float(oct_cfg.get("opacity_lr", 0.04))
+        self.opacity_lr = float(oct_cfg.get("opacity_lr", 0.01))
 
         self.active_sh_degree = 0
         self.max_sh_degree = 0
@@ -184,15 +184,43 @@ class OctreeFeatureMap:
         else:
             self.optimizer = None
 
+    def update_learning_rate(self, progress: float) -> None:
+        """Smooth exponential LR decay across final_refine (progress in [0.0, 1.0])."""
+        if self.optimizer is None:
+            return
+        p = min(max(float(progress), 0.0), 1.0)
+        lr_table = {
+            "xyz": self.xyz_lr * (0.01 ** p),
+            "f_dc": self.rgb_lr * (0.10 ** p),
+            "opacity": self.opacity_lr * (0.20 ** p),
+            "scaling": self.scale_lr * (0.20 ** p),
+            "rotation": self.rot_lr * (0.20 ** p),
+        }
+        for group in self.optimizer.param_groups:
+            name = group.get("name", "")
+            if name in lr_table:
+                group["lr"] = lr_table[name]
+
     @torch.no_grad()
-    def clamp_params(self) -> None:
+    def clamp_params(
+        self,
+        xyz_anchor: Optional[torch.Tensor] = None,
+        refine_mode: bool = False,
+    ) -> None:
         if self._xyz.shape[0] == 0:
             return
         self.log_odds.data.clamp_(self.min_log_odds, self.max_log_odds)
+        confirmed = self.n_obs >= 2
+        if confirmed.any():
+            self.log_odds.data[confirmed] = torch.clamp(self.log_odds.data[confirmed], min=0.8)
         delta_v = self.base_voxel_size * torch.pow(2.0, self.anchor_level.float()).unsqueeze(-1)
-        min_s = torch.log(torch.clamp(0.10 * delta_v, min=1e-5))
-        max_s = torch.log(torch.clamp(3.00 * delta_v, min=1e-4))
+        min_mult = 0.30 if refine_mode else 0.45
+        min_s = torch.log(torch.clamp(min_mult * delta_v, min=1e-5))
+        max_s = torch.log(torch.clamp(1.50 * delta_v, min=1e-4))
         self._scaling.data.clamp_(min=min_s, max=max_s)
+        if xyz_anchor is not None and xyz_anchor.shape == self._xyz.shape:
+            max_disp = 1.50 * delta_v
+            self._xyz.data.copy_(torch.clamp(self._xyz.data, xyz_anchor - max_disp, xyz_anchor + max_disp))
 
     @torch.no_grad()
     def sync_local_from_world(self) -> None:
@@ -416,23 +444,19 @@ class OctreeFeatureMap:
                     vis_idx = front_idx[in_img]
                     uv_v, uv_u = v_px[in_img], u_px[in_img]
                     z_vis = zf[in_img]
-                    # 5x5 min-pool protects foreground object/table edges from adjacent background depth
+                    # 7x7 min-pool protects foreground object/table edges from adjacent background depth
                     valid_depth_for_min = torch.where(depth > 0.1, depth, torch.full_like(depth, 1e6))
                     d_obs_min = -F.max_pool2d(
-                        -valid_depth_for_min.unsqueeze(0).unsqueeze(0), kernel_size=5, stride=1, padding=2
+                        -valid_depth_for_min.unsqueeze(0).unsqueeze(0), kernel_size=7, stride=1, padding=3
                     ).squeeze(0).squeeze(0)
                     d_min_v = d_obs_min[uv_v, uv_u]
                     d_raw_v = depth[uv_v, uv_u]
                     w_obs = w_map[uv_v, uv_u]
-                    # Margin >= max(0.25m, 15% of depth) prevents monocular Metric3D scale jitter from carving static walls
-                    margin = torch.clamp(0.15 * d_min_v, min=0.25)
-                    carve = (
-                        (self.n_obs[vis_idx] <= 4)
-                        & (w_obs > 0.75)
-                        & (
-                            ((d_min_v < 1e5) & (z_vis < d_min_v - margin))
-                            | (d_raw_v > self.far_depth)
-                        )
+                    # Margin >= max(0.35m, 20% of depth) protects static walls under mono jitter while carving actor ghosts
+                    margin = torch.clamp(0.20 * d_min_v, min=0.35)
+                    carve = (w_obs > 0.75) & (
+                        ((d_min_v < 1e5) & (z_vis < d_min_v - margin))
+                        | (d_raw_v > self.far_depth)
                     )
                     if carve.any():
                         c_idx = vis_idx[carve]
@@ -443,6 +467,7 @@ class OctreeFeatureMap:
                         lo_work = self.log_odds.detach().clone()
                         lo_work[c_idx] = new_lo
                         self.log_odds = lo_work
+                        self.n_obs[c_idx] = torch.clamp(self.n_obs[c_idx] - 1, min=0)
                         evict = self.log_odds.squeeze(-1) < self.evict_log_odds
                         if evict.any():
                             f_dc_work = self._filter_anchors(~evict, f_dc_work)
@@ -501,7 +526,7 @@ class OctreeFeatureMap:
         focal = max(math.sqrt(float(viewpoint.fx) * float(viewpoint.fy)), 1e-6)
         delta_p = p_local[:, 2] / focal
         level_s = torch.clamp(
-            torch.floor(torch.log2(torch.clamp(2.5 * delta_p / self.base_voxel_size, min=1e-6))).to(torch.int64),
+            torch.floor(torch.log2(torch.clamp(1.5 * delta_p / self.base_voxel_size, min=1e-6))).to(torch.int64),
             0,
             self.num_levels - 1,
         )
@@ -563,6 +588,15 @@ class OctreeFeatureMap:
                 lo_work[dst] + w_m * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds
             )
             self.log_odds = lo_work
+            # Gently refine early anchor positions toward the multi-view weighted average
+            xyz_work = self._xyz.detach().clone()
+            settle = W_old.squeeze(-1) < 6.0
+            if settle.any():
+                dst_s = dst[settle]
+                xyz_work[dst_s] = (
+                    W_old[settle] * xyz_work[dst_s] + w_m[settle] * x_world_u[matched][settle]
+                ) / W_new[settle].clamp_min(1e-6)
+                self._xyz = xyz_work
             self.feat_16[dst] = F.normalize(
                 W_old * self.feat_16[dst] + w_m * feat_u[matched], p=2, dim=-1, eps=1e-6
             )
@@ -579,11 +613,11 @@ class OctreeFeatureMap:
             lvl_new = level_u[unm]
             delta_v = self.base_voxel_size * torch.pow(2.0, lvl_new.float()).unsqueeze(-1)
             scales_new = torch.log(
-                torch.clamp(torch.cat([1.20 * delta_v, 1.20 * delta_v, 0.25 * delta_v], dim=-1), min=1e-6)
+                torch.clamp(torch.cat([1.10 * delta_v, 1.10 * delta_v, 0.25 * delta_v], dim=-1), min=1e-6)
             )
             w_new = w_mean[unm].unsqueeze(-1)
-            # High initial opacity (~0.88-0.90) on static surfaces prevents gray background bleed & pinholes
-            lo_new = torch.clamp(1.0 + w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
+            # High initial opacity (~0.90-0.92) on static surfaces prevents background bleed & pinholes
+            lo_new = torch.clamp(1.2 + w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
             fdc_new = RGB2SH(rgb_u[unm]).unsqueeze(1)
 
             self.keys = torch.cat([self.keys, uniq_keys[unm]], dim=0)
@@ -608,10 +642,10 @@ class OctreeFeatureMap:
             order = torch.argsort(self.keys)
             f_dc_work = self._filter_anchors(order, f_dc_work)
 
-        # Enforce max_anchors cap while preserving sorted self.keys invariant
+        # Enforce max_anchors cap while preserving uniform spatial wall coverage and sorted self.keys invariant
         if self.keys.shape[0] > self.max_anchors:
             dist = torch.norm(self._xyz - t_c2w.unsqueeze(0), dim=-1)
-            priority = self.log_odds.squeeze(-1) - torch.where(
+            priority = torch.clamp(self.log_odds.squeeze(-1), max=2.0) - 0.02 * dist - torch.where(
                 dist > 60.0,
                 torch.tensor(1000.0, dtype=torch.float32, device=self.device),
                 torch.tensor(0.0, dtype=torch.float32, device=self.device),
@@ -621,6 +655,7 @@ class OctreeFeatureMap:
             keep_mask[keep_idx] = True
             f_dc_work = self._filter_anchors(keep_mask, f_dc_work)
 
+        self.sync_local_from_world()
         self._refresh_optimizer(f_dc_work)
         return n_inserted
 
