@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from src.utils.dyn_uncertainty.mapping_utils import compute_dino_regularization_loss
 
 
 class MLPNetwork(nn.Module):
@@ -99,35 +98,48 @@ class FirstPrinciplesUncertaintyModel(nn.Module):
 class LoRATrackerNet(nn.Module):
     """
     Tracker-side uncertainty network using Low-Rank Adaptation (LoRA).
-    It wraps the mapper's base MLPNetwork and injects low-rank perturbations 
-    during tracking to rapidly fit geometric motion without destroying the base prior.
+    Stores frozen base MLP weights as registered buffers (updated in-place via
+    sync_base_weights) and merges W_eff = W_base + (B @ A) * scaling once per
+    layer before the pixel GEMM.
     """
     def __init__(self, base_net: nn.Module, rank: int = 4, alpha: float = 8.0):
         super().__init__()
-        self.base_net = base_net
         self.rank = rank
         self.scaling = alpha / rank
-        
+        self.num_layers = len(base_net.layers)
+        self.net_activation = base_net.net_activation
+
         self.lora_A = nn.ParameterList()
         self.lora_B = nn.ParameterList()
-        
-        # base_net is an MLPNetwork
-        for layer in self.base_net.layers:
+
+        for i, layer in enumerate(base_net.layers):
+            self.register_buffer(f"base_w_{i}", layer.weight.detach().clone())
+            self.register_buffer(f"base_b_{i}", layer.bias.detach().clone())
             self.lora_A.append(nn.Parameter(torch.zeros(rank, layer.in_features)))
             self.lora_B.append(nn.Parameter(torch.zeros(layer.out_features, rank)))
-            
-        self.lora_out_A = nn.Parameter(torch.zeros(rank, self.base_net.output_layer.in_features))
-        self.lora_out_B = nn.Parameter(torch.zeros(self.base_net.output_layer.out_features, rank))
-        
+
+        self.register_buffer("base_out_w", base_net.output_layer.weight.detach().clone())
+        self.register_buffer("base_out_b", base_net.output_layer.bias.detach().clone())
+        self.lora_out_A = nn.Parameter(torch.zeros(rank, base_net.output_layer.in_features))
+        self.lora_out_B = nn.Parameter(torch.zeros(base_net.output_layer.out_features, rank))
+
         for a in self.lora_A:
             nn.init.kaiming_normal_(a, mode='fan_in', nonlinearity='linear')
         for b in self.lora_B:
             nn.init.zeros_(b)
-            
+
         nn.init.kaiming_normal_(self.lora_out_A, mode='fan_in', nonlinearity='linear')
         nn.init.zeros_(self.lora_out_B)
-        
+
         self.softplus = nn.Softplus()
+
+    @torch.no_grad()
+    def sync_base_weights(self, base_net: nn.Module) -> None:
+        for i, layer in enumerate(base_net.layers):
+            getattr(self, f"base_w_{i}").copy_(layer.weight)
+            getattr(self, f"base_b_{i}").copy_(layer.bias)
+        self.base_out_w.copy_(base_net.output_layer.weight)
+        self.base_out_b.copy_(base_net.output_layer.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         has_batch = (x.dim() == 4)
@@ -135,19 +147,18 @@ class LoRATrackerNet(nn.Module):
             x = x.unsqueeze(0)
         B, H, W, C = x.shape
         x = x.reshape(-1, C)
-        
-        for i, layer in enumerate(self.base_net.layers):
-            base_out = layer(x)
-            lora_out = F.linear(F.linear(x, self.lora_A[i]), self.lora_B[i])
-            x = base_out + lora_out * self.scaling
-            x = self.base_net.net_activation(x)
-            # dropout is disabled during tracking due to eval() or just implicitly
-        
-        base_out = self.base_net.output_layer(x)
-        lora_out = F.linear(F.linear(x, self.lora_out_A), self.lora_out_B)
-        x = base_out + lora_out * self.scaling
+
+        for i in range(self.num_layers):
+            base_w = getattr(self, f"base_w_{i}")
+            base_b = getattr(self, f"base_b_{i}")
+            w_eff = base_w + (self.lora_B[i] @ self.lora_A[i]) * self.scaling
+            x = F.linear(x, w_eff, base_b)
+            x = self.net_activation(x)
+
+        w_out_eff = self.base_out_w + (self.lora_out_B @ self.lora_out_A) * self.scaling
+        x = F.linear(x, w_out_eff, self.base_out_b)
         x = self.softplus(x)
-        
+
         return x.view(B, H, W) if has_batch else x.view(H, W)
 
 class SmallTrackerMLP(nn.Module):

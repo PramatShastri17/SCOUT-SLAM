@@ -216,8 +216,6 @@ def compute_mapping_loss_components(
     ssim_fraction: float,
     uncertainty_config: dict,
     mask: Optional[torch.Tensor] = None,
-
-    tracker_weight: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compute essential components for uncertainty-aware mapping loss.
@@ -314,31 +312,9 @@ def compute_mapping_loss_components(
     # do not penalize far away pixels
     small_depth_loss[small_depth > depth_threshold] = 0.0
 
-
-
-    # Adaptive Bayesian Prior: Modulate log(sigma) penalty using scaled tracker weights
-    if tracker_weight is not None:
-        w_resampled = resample_tensor_to_shape(
-            tracker_weight.detach().to(processed_uncertainty.device),
-            processed_uncertainty.shape,
-            "bilinear"
-        )
-        gamma = uncertainty_config.get('gamma', 1.0)
-        
-        # Residual-Gated Prior
-        uncer_depth_mult = uncertainty_config.get("uncer_depth_mult", 0.2)
-        combined_residual = filtered_ssim_loss + uncer_depth_mult * small_depth_loss
-        alpha = uncertainty_config.get('residual_gate_alpha', 0.05)
-        residual_gate = torch.exp(-alpha * combined_residual)
-        
-        # formulation: lambda(W) = 0.97 + gamma * W * Gate
-        log_sigma_weight = 0.98 + gamma * w_resampled * residual_gate
-    else:
-        log_sigma_weight = 1.0
-
     uncertainty_loss = (
         filtered_ssim_loss / processed_uncertainty ** 2
-        + log_sigma_weight * torch.log(processed_uncertainty)
+        + torch.log(processed_uncertainty)
         + uncertainty_config["uncer_depth_mult"]
         * small_depth_loss
         / processed_uncertainty ** 2

@@ -97,7 +97,6 @@ class Frontend:
 
         # update visualization
         self.video.set_dirty(self.graph.ii.min(), self.t1)
-        torch.cuda.empty_cache()
 
     def __initialize(self):
         """ initialize the SLAM system, i.e. bootstrapping """
@@ -176,7 +175,12 @@ class Frontend:
         # do update
         elif self.is_initialized and self.t1 < self.video.counter.value:
             if self.cfg['tracking']["uncertainty_params"]['activate']:
-                self.video.update_all_uncertainty_mask()
+                if getattr(self.video, '_tracker_net_trained', False):
+                    new_idx = self.video.counter.value - 1
+                    if new_idx >= 0 and not self.video._uncertainty_initialized[new_idx]:
+                        self.video.init_keyframe_uncertainty(new_idx)
+                else:
+                    self.video.update_all_uncertainty_mask()
             self.__update(force_to_add_keyframe)
             self.video.update_valid_depth_mask()
 

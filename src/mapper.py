@@ -31,6 +31,8 @@ from thirdparty.gaussian_splatting.utils.graphics_utils import (
     getWorld2View2,
 )
 from src.depth_video import DepthVideo
+from src.octree_map import OctreeFeatureMap
+from src.octree_renderer import render_octree
 from src.utils.datasets import get_dataset, load_metric_depth, load_img_feature
 from src.utils.common import as_intrinsics_matrix, setup_seed
 from src.utils.Printer import Printer, FontColor
@@ -38,6 +40,7 @@ from src.utils.pose_utils import update_pose
 from src.utils.slam_utils import (
     get_loss_mapping,
     get_loss_mapping_uncertainty,
+    get_loss_octree_mapping,
     get_loss_tracking,
 )
 from src.utils.camera_utils import Camera
@@ -58,7 +61,6 @@ class Mapper(object):
     ):
         # setup seed
         setup_seed(slam.cfg["setup_seed"])
-        torch.autograd.set_detect_anomaly(True)
 
         self.config = slam.cfg
         # Inject tracking's use_metric_depth into mapping config for slam_utils to read
@@ -68,8 +70,10 @@ class Mapper(object):
         self.verbose = slam.verbose
         self.device = torch.device(self.config["device"])
         self.video: DepthVideo = slam.video
+        self.use_octree = self.config["mapping"].get("use_octree", True)
+        self._munet_trained = False
 
-        # Set gaussian model
+        # Set scene representation (OctreeFeatureMap or legacy GaussianModel)
         self.model_params = munchify(self.config["mapping"]["model_params"])
         self.opt_params = munchify(self.config["mapping"]["opt_params"])
         self.pipeline_params = munchify(self.config["mapping"]["pipeline_params"])
@@ -77,9 +81,12 @@ class Mapper(object):
             "spherical_harmonics"
         ]
         self.model_params.sh_degree = 3 if use_spherical_harmonics else 0
-        self.gaussians = GaussianModel(self.model_params.sh_degree, config=self.config)
-        self.gaussians.init_lr(6.0)
-        self.gaussians.training_setup(self.opt_params)
+        if self.use_octree:
+            self.gaussians = OctreeFeatureMap(config=self.config, device=self.device)
+        else:
+            self.gaussians = GaussianModel(self.model_params.sh_degree, config=self.config)
+            self.gaussians.init_lr(6.0)
+            self.gaussians.training_setup(self.opt_params)
 
         # Set background color
         bg_color = [0, 0, 0]
@@ -210,74 +217,124 @@ class Mapper(object):
             self.frame_idxs.append(frame_idx)
             self.video_idxs.append(video_idx)
 
-            # We need to render from the current pose to obtain the "n_touched" variable
-            # which is used later on
-            render_pkg = render(
-                viewpoint, self.gaussians, self.pipeline_params, self.background
-            )
-            curr_visibility = (render_pkg["n_touched"] > 0).long()
+            if self.use_octree:
+                if self.uncertainty_aware and viewpoint.features is not None:
+                    feat_16 = self.gaussians.project_features(viewpoint.features)
+                    viewpoint.feat_16 = feat_16
+                else:
+                    feat_16 = torch.zeros(
+                        (
+                            max(1, viewpoint.image_height // 14),
+                            max(1, viewpoint.image_width // 14),
+                            16,
+                        ),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
 
-            # Always create kf
-            self.cameras[video_idx] = viewpoint
-            self.current_window, _ = self._add_to_window(
-                video_idx,
-                curr_visibility,
-                self.occ_aware_visibility,
-                self.current_window,
-            )
-            self.is_kf[video_idx] = True
-            self.depth_dict[video_idx] = torch.tensor(viewpoint.depth).to(self.device)
-            self.frame_count_log[video_idx] = 0
+                # Step 1: Render-Before-Fuse MUNet update
+                curr_visibility = None
+                if self.uncertainty_aware and self.gaussians.get_xyz.shape[0] > 0:
+                    self.uncer_optimizer.zero_grad(set_to_none=True)
+                    with torch.no_grad():
+                        render_pkg = self._render(viewpoint, render_features=True)
+                    _, loss_uncer_pre = get_loss_octree_mapping(
+                        self.config["mapping"],
+                        render_pkg,
+                        viewpoint,
+                        feat_16,
+                        self.uncer_network,
+                        initialization=False,
+                        polish_rgb=False,
+                    )
+                    if loss_uncer_pre.requires_grad:
+                        loss_uncer_pre.backward()
+                        self._step_uncer_optimizer()
+                    if render_pkg["n_touched"].numel() > 0:
+                        curr_visibility = (render_pkg["n_touched"] > 0).long()
 
-            self.gaussians.extend_from_pcd_seq(
-                viewpoint, kf_id=video_idx, init=False, depthmap=viewpoint.depth
-            )
+                self.cameras[video_idx] = viewpoint
+                self.is_kf[video_idx] = True
+                self.depth_dict[video_idx] = torch.tensor(viewpoint.depth).to(self.device)
+                self.frame_count_log[video_idx] = 0
 
-            # Conditionally unblock the tracker here! Allow it to run asynchronously while we optimize the map.
-            if self.config['mapping'].get('async_tracker', True):
-                self.pipe.send("continue")
+                added_to_window = False
+                if curr_visibility is not None:
+                    self.current_window, _ = self._add_to_window(
+                        video_idx,
+                        curr_visibility,
+                        self.occ_aware_visibility,
+                        self.current_window,
+                    )
+                    added_to_window = True
 
-            opt_params = []
-            for cam_idx in range(len(self.current_window)):
-                if self.current_window[cam_idx] == 0:
-                    # Do not add first frame for exposure optimization
-                    continue
-                viewpoint = self.cameras[self.current_window[cam_idx]]
-                opt_params.append(
-                    {
-                        "params": [viewpoint.exposure_a],
-                        "lr": 0.01,
-                        "name": "exposure_a_{}".format(viewpoint.uid),
-                    }
+                # Step 2: Fuse into Octree + Sky Shell
+                w_static = self._compute_static_weight(video_idx, viewpoint)
+                c2w = self._viewpoint_c2w(viewpoint)
+                self.gaussians.fuse_keyframe(viewpoint, video_idx, c2w, w_static, feat_16)
+
+                if not added_to_window:
+                    with torch.no_grad():
+                        render_pkg = self._render(viewpoint, render_features=False)
+                    curr_visibility = (render_pkg["n_touched"] > 0).long()
+                    self.current_window, _ = self._add_to_window(
+                        video_idx,
+                        curr_visibility,
+                        self.occ_aware_visibility,
+                        self.current_window,
+                    )
+
+                # Conditionally unblock the tracker before micro-polish
+                if self.config["mapping"].get("async_tracker", True):
+                    self.pipe.send("continue")
+
+                self._rebuild_keyframe_optimizers(self.current_window)
+
+                # Step 3: Fast Micro-Polish (NO densify_and_prune)
+                self.map_opt_octree(
+                    self.current_window, iters=self.octree_mapping_iters
                 )
-                opt_params.append(
-                    {
-                        "params": [viewpoint.exposure_b],
-                        "lr": 0.01,
-                        "name": "exposure_b_{}".format(viewpoint.uid),
-                    }
-                )
-            self.keyframe_optimizers = torch.optim.Adam(opt_params)
+            else:
+                # Legacy GaussianModel online mapping path
+                render_pkg = self._render(viewpoint, render_features=False)
+                curr_visibility = (render_pkg["n_touched"] > 0).long()
 
-            with Lock():
-                if self.config['fast_mode']:
-                    # We are in fast mode,
-                    # update map and uncertainty MLP every 4 key frames
+                self.cameras[video_idx] = viewpoint
+                self.current_window, _ = self._add_to_window(
+                    video_idx,
+                    curr_visibility,
+                    self.occ_aware_visibility,
+                    self.current_window,
+                )
+                self.is_kf[video_idx] = True
+                self.depth_dict[video_idx] = torch.tensor(viewpoint.depth).to(self.device)
+                self.frame_count_log[video_idx] = 0
+
+                self.gaussians.extend_from_pcd_seq(
+                    viewpoint, kf_id=video_idx, init=False, depthmap=viewpoint.depth
+                )
+
+                if self.config["mapping"].get("async_tracker", True):
+                    self.pipe.send("continue")
+
+                self._rebuild_keyframe_optimizers(self.current_window)
+
+                if self.config["fast_mode"]:
                     if video_idx % 4 == 0:
                         gaussian_split = self.map_opt_online(
                             self.current_window, iters=self.mapping_itr_num
                         )
                     else:
                         self._update_occ_aware_visibility(self.current_window)
+                        gaussian_split = False
                 else:
                     gaussian_split = self.map_opt_online(
                         self.current_window, iters=self.mapping_itr_num
                     )
 
                 if gaussian_split:
-                    # do one more iteration after densify and prune
                     self.map_opt_online(self.current_window, iters=1)
-            torch.cuda.empty_cache()
+                torch.cuda.empty_cache()
 
             if self.config['gui']:
                 self._send_to_gui(video_idx)
@@ -322,6 +379,95 @@ class Mapper(object):
         self.deform_gaussians = self.config["mapping"]["deform_gaussians"]
         self.online_plotting = self.config["mapping"]["online_plotting"]
 
+        oct_cfg = mapping_config.get("octree_params", {})
+        self.octree_init_iters = oct_cfg.get(
+            "octree_init_iters", mapping_config.get("octree_init_iters", 30)
+        )
+        self.octree_mapping_iters = oct_cfg.get(
+            "octree_mapping_iters", mapping_config.get("octree_mapping_iters", 15)
+        )
+        self.octree_final_iters = oct_cfg.get(
+            "octree_final_iters", mapping_config.get("octree_final_iters", 100)
+        )
+
+    def _render(self, viewpoint: Camera, render_features: bool = False):
+        if self.use_octree:
+            return render_octree(
+                viewpoint,
+                self.gaussians,
+                self.pipeline_params,
+                self.background,
+                render_features=render_features,
+            )
+        return render(
+            viewpoint, self.gaussians, self.pipeline_params, self.background
+        )
+
+    def _step_uncer_optimizer(self):
+        if not self.uncertainty_aware:
+            return
+        with getattr(self.video, "uncer_lock", Lock()):
+            self.uncer_optimizer.step()
+            self.uncer_optimizer.zero_grad(set_to_none=True)
+            if hasattr(self.video, "increment_munet_version"):
+                self.video.increment_munet_version()
+        self._munet_trained = True
+
+    def _viewpoint_c2w(self, viewpoint: Camera) -> torch.Tensor:
+        w2c = torch.eye(4, dtype=torch.float32, device=self.device)
+        w2c[:3, :3] = viewpoint.R
+        w2c[:3, 3] = viewpoint.T
+        return torch.linalg.inv(w2c)
+
+    def _rebuild_keyframe_optimizers(self, kf_indices):
+        opt_params = []
+        for kf_idx in kf_indices:
+            if kf_idx == 0:
+                continue
+            vp = self.cameras[kf_idx]
+            opt_params.append(
+                {
+                    "params": [vp.exposure_a],
+                    "lr": 0.01,
+                    "name": f"exposure_a_{vp.uid}",
+                }
+            )
+            opt_params.append(
+                {
+                    "params": [vp.exposure_b],
+                    "lr": 0.01,
+                    "name": f"exposure_b_{vp.uid}",
+                }
+            )
+        self.keyframe_optimizers = (
+            torch.optim.Adam(opt_params) if len(opt_params) > 0 else None
+        )
+
+    @torch.no_grad()
+    def _compute_static_weight(self, video_idx: int, viewpoint: Camera) -> torch.Tensor:
+        target_shape = (viewpoint.image_height, viewpoint.image_width)
+        if not self.uncertainty_aware:
+            return torch.ones(target_shape, dtype=torch.float32, device=self.device)
+
+        uncer_inv = getattr(self.video, "uncertainties_inv", None)
+        if uncer_inv is not None:
+            w_track_raw = uncer_inv[video_idx].to(self.device).float()
+            w_track = torch.clamp(
+                map_utils.resample_tensor_to_shape(w_track_raw, target_shape), 0.0, 1.0
+            )
+        else:
+            w_track = torch.ones(target_shape, dtype=torch.float32, device=self.device)
+
+        if not self._munet_trained or viewpoint.features is None:
+            return w_track
+
+        with getattr(self.video, "uncer_lock", Lock()):
+            u_map, _ = self.uncer_network(viewpoint.features.to(self.device))
+        u_proc = torch.clamp(u_map, min=0.1) + 1e-3
+        u_map_resized = map_utils.resample_tensor_to_shape(u_proc, target_shape)
+        w_map = torch.clamp(0.5 / (u_map_resized ** 2), 0.0, 1.0)
+        return torch.minimum(w_track, w_map)
+
     def _get_viewpoint(self, video_idx: int, frame_idx: int) -> Tuple[Camera, bool]:
         """
         Create and initialize a Camera object for a given frame.
@@ -353,9 +499,20 @@ class Mapper(object):
 
         # Load features if uncertainty-aware
         if self.uncertainty_aware:
-            features = load_img_feature(
-                frame_idx, self.save_dir, suffix=load_feature_suffix
-            ).to(self.device)
+            features = None
+            dino_shared = getattr(self.video, "dino_feats", None)
+            if (
+                not self.config["mapping"]["full_resolution"]
+                and dino_shared is not None
+                and video_idx < dino_shared.shape[0]
+            ):
+                cached_feat = dino_shared[video_idx]
+                if bool(cached_feat.any()):
+                    features = cached_feat.clone().to(self.device)
+            if features is None:
+                features = load_img_feature(
+                    frame_idx, self.save_dir, suffix=load_feature_suffix
+                ).to(self.device)
         else:
             features = None
 
@@ -395,6 +552,9 @@ class Mapper(object):
         This includes updating camera poses, depths, and mapping points (deform gaussians)
         for all keyframes.
         """
+        any_pose_changed = False
+        c2w_dict = {}
+
         for keyframe_idx, frame_idx in zip(self.video_idxs, self.frame_idxs):
             # Get updated pose and depth
             if self.video.metric_depth_reg:
@@ -403,7 +563,7 @@ class Mapper(object):
                 depth_updated = None
                 invalid = False
             else:
-                if self.config['tracking'].get('use_metric_depth', True):
+                if self.config["tracking"].get("use_metric_depth", True):
                     metric_depth = load_metric_depth(frame_idx, self.save_dir).to(
                         self.device
                     )
@@ -412,6 +572,10 @@ class Mapper(object):
                 depth_updated, w2c_updated, invalid = self.get_w2c_and_depth(
                     keyframe_idx, frame_idx, metric_depth
                 )
+                c2w_updated = torch.linalg.inv(w2c_updated)
+
+            if self.is_kf.get(keyframe_idx, False):
+                c2w_dict[int(keyframe_idx)] = torch.linalg.inv(w2c_updated)
 
             # Get old pose
             w2c_old = torch.eye(4, device=self.device)
@@ -422,24 +586,18 @@ class Mapper(object):
             if pose_unchanged and depth_updated is None:
                 continue
 
+            if not pose_unchanged:
+                any_pose_changed = True
+
             # Update camera
             self.cameras[keyframe_idx].update_RT(
                 w2c_updated[:3, :3], w2c_updated[:3, 3]
             )
             if depth_updated is not None:
                 self.cameras[keyframe_idx].depth = depth_updated.cpu().numpy()
-                self.depth_dict[keyframe_idx] = depth_updated
 
-            # Update viewpoint if it exists
-            if self.is_kf[keyframe_idx]:
-                self.cameras[keyframe_idx].update_RT(
-                    w2c_updated[:3, :3], w2c_updated[:3, 3]
-                )
-                if depth_updated is not None:
-                    self.cameras[keyframe_idx].depth = depth_updated.cpu().numpy()
-
-            # Update mapping parameters
-            if self.deform_gaussians and self.is_kf[keyframe_idx]:
+            # Legacy per-KF deformation path
+            if not self.use_octree and self.deform_gaussians and self.is_kf[keyframe_idx]:
                 if invalid or depth_updated is None:
                     self._update_mapping_points(
                         keyframe_idx,
@@ -457,6 +615,14 @@ class Mapper(object):
                         depth_updated,
                         self.depth_dict[keyframe_idx],
                     )
+
+            if depth_updated is not None:
+                self.depth_dict[keyframe_idx] = depth_updated
+
+        if self.use_octree and any_pose_changed and self.deform_gaussians and len(c2w_dict) > 0:
+            self.gaussians.deform_from_poses(c2w_dict)
+            if len(self.current_window) > 0:
+                self._update_occ_aware_visibility(self.current_window)
 
     def _update_mapping_points(
         self, frame_idx, w2c, w2c_old, depth, depth_old, method=None
@@ -587,16 +753,12 @@ class Mapper(object):
                 scales, "scaling"
             )["scaling"]
 
+    @torch.no_grad()
     def _update_occ_aware_visibility(self, current_window):
         self.occ_aware_visibility = {}
         for kf_idx in current_window:
             viewpoint = self.cameras[kf_idx]
-            render_pkg = render(
-                viewpoint,
-                self.gaussians,
-                self.pipeline_params,
-                self.background,
-            )
+            render_pkg = self._render(viewpoint, render_features=False)
             self.occ_aware_visibility[kf_idx] = (
                 render_pkg["n_touched"] > 0
             ).long()
@@ -691,6 +853,13 @@ class Mapper(object):
         removed_frame = None
         for i in range(N_dont_touch, len(window)):
             kf_idx = window[i]
+            if (
+                kf_idx not in occ_aware_visibility
+                or occ_aware_visibility[kf_idx].shape != cur_frame_visibility_filter.shape
+            ):
+                with torch.no_grad():
+                    occ_pkg = self._render(self.cameras[kf_idx], render_features=False)
+                occ_aware_visibility[kf_idx] = (occ_pkg["n_touched"] > 0).long()
             # szymkiewicz–simpson coefficient
             intersection = torch.logical_and(
                 cur_frame_visibility_filter, occ_aware_visibility[kf_idx]
@@ -699,7 +868,7 @@ class Mapper(object):
                 cur_frame_visibility_filter.count_nonzero(),
                 occ_aware_visibility[kf_idx].count_nonzero(),
             )
-            point_ratio_2 = intersection / denom
+            point_ratio_2 = (intersection / denom) if denom > 0 else 0.0
             cut_off = (
                 self.config["mapping"]["Training"]["kf_cutoff"]
                 if "kf_cutoff" in self.config["mapping"]["Training"]
@@ -744,7 +913,7 @@ class Mapper(object):
         """
         viewpoint = self.cameras[video_idx]
         
-        render_pkg = render(viewpoint, self.gaussians, self.pipeline_params, self.background)
+        render_pkg = self._render(viewpoint, render_features=False)
         rendered_img = render_pkg["render"].detach()
         gt_image = viewpoint.original_image.cuda()
         ssim_map = torch.abs(rendered_img - gt_image).mean(dim=0).cpu().numpy()
@@ -783,23 +952,17 @@ class Mapper(object):
         self.frame_count_log = {}
         self.current_window = []
         self.keyframe_optimizers = None
-
-        # Keys are video_idx and value is boolean.
-        # This is only useful in ablation study of no depth-regularization
         self.is_kf = {}
-
-        # Create dictionary which stores the depth maps from the previous iteration
-        # This depth is used during map deformation if we have missing pixels
         self.depth_dict = {}
-
-        # Dictionary of Camera objects at the frame index
-        # self.cameras contains all cameras.
         self.cameras = {}
+        self.frame_idxs = []
+        self.video_idxs = []
+        self._munet_trained = False
 
-        # remove all gaussians
-        self.gaussians.prune_points(self.gaussians.unique_kfIDs >= 0)
-
-        opt_params = []
+        if self.use_octree:
+            self.gaussians.reset()
+        else:
+            self.gaussians.prune_points(self.gaussians.unique_kfIDs >= 0)
 
         for video_idx in range(cur_video_idx + 1):
             frame_idx = int(self.video.timestamp[video_idx])
@@ -807,47 +970,70 @@ class Mapper(object):
             self.video_idxs.append(video_idx)
 
             viewpoint, invalid = self._get_viewpoint(video_idx, frame_idx)
-            # Dictionary of Camera objects at the frame index
             self.cameras[video_idx] = viewpoint
 
             if invalid:
-                # Only happens when not using metric depth for tracking regularization
                 self.printer.print("WARNING: Too few valid pixels from droid depth", FontColor.MAPPER)
                 self.is_kf[video_idx] = False
-                continue  # too few valid pixels from droid depth
+                continue
 
-            # update the dictionaries
             self.depth_dict[video_idx] = torch.tensor(viewpoint.depth).to(self.device)
             self.is_kf[video_idx] = True
             self.frame_count_log[video_idx] = 0
-
-            self.gaussians.extend_from_pcd_seq(
-                viewpoint, kf_id=video_idx, init=True, depthmap=viewpoint.depth
-            )
-
             self.current_window.append(video_idx)
 
-            # Do not add first frame for exposure optimization
-            if video_idx != 0:
-                opt_params.append(
-                    {
-                        "params": [viewpoint.exposure_a],
-                        "lr": 0.01,
-                        "name": "exposure_a_{}".format(viewpoint.uid),
-                    }
+            if not self.use_octree:
+                self.gaussians.extend_from_pcd_seq(
+                    viewpoint, kf_id=video_idx, init=True, depthmap=viewpoint.depth
                 )
-                opt_params.append(
-                    {
-                        "params": [viewpoint.exposure_b],
-                        "lr": 0.01,
-                        "name": "exposure_b_{}".format(viewpoint.uid),
-                    }
-                )
-        self.keyframe_optimizers = torch.optim.Adam(opt_params)
 
-        self.initialize_map_opt()
-        # Only keep the recent <self.window_size> number of keyframes in the window
-        self.current_window = self.current_window[-self.window_size :]
+        if self.use_octree:
+            valid_cams = [
+                self.cameras[idx]
+                for idx in self.current_window
+                if self.cameras[idx].features is not None
+            ]
+            if self.uncertainty_aware and len(valid_cams) > 0:
+                self.gaussians.fit_pca(torch.stack([cam.features for cam in valid_cams]))
+
+            for video_idx in self.current_window:
+                vp = self.cameras[video_idx]
+                w_static = self._compute_static_weight(video_idx, vp)
+                if self.uncertainty_aware and vp.features is not None:
+                    feat_16 = self.gaussians.project_features(vp.features)
+                    vp.feat_16 = feat_16
+                else:
+                    feat_16 = torch.zeros(
+                        (
+                            max(1, vp.image_height // 14),
+                            max(1, vp.image_width // 14),
+                            16,
+                        ),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                c2w = self._viewpoint_c2w(vp)
+                self.gaussians.fuse_keyframe(vp, video_idx, c2w, w_static, feat_16)
+
+            self._rebuild_keyframe_optimizers(self.current_window)
+            self.map_opt_octree(
+                self.current_window,
+                iters=self.octree_init_iters,
+                initialization=True,
+            )
+            self.current_window = self.current_window[-self.window_size :]
+            self._update_occ_aware_visibility(self.current_window)
+            self.printer.print("Initialized octree map", FontColor.MAPPER)
+
+            if self.online_plotting:
+                plot_dir = self.save_dir + "/online_plots"
+                for cur_idx in self.current_window:
+                    self.save_fig_everything(cur_idx, plot_dir, "_init")
+        else:
+            self._rebuild_keyframe_optimizers(self.current_window)
+            self.initialize_map_opt()
+            self.current_window = self.current_window[-self.window_size :]
+            self._update_occ_aware_visibility(self.current_window)
 
         if self.config['gui']:
             self._send_to_gui(cur_video_idx)
@@ -929,9 +1115,7 @@ class Mapper(object):
         pose_optimizer = torch.optim.Adam(opt_params)
         tracking_itr_num = 100  # This number is taken from monoGS
         for _ in range(tracking_itr_num):
-            render_pkg = render(
-                viewpoint, self.gaussians, self.pipeline_params, self.background
-            )
+            render_pkg = self._render(viewpoint, render_features=False)
             image, depth, opacity = (
                 render_pkg["render"],
                 render_pkg["depth"],
@@ -1017,11 +1201,6 @@ class Mapper(object):
                         depth.unsqueeze(0), viewpoint.depth.shape, mode="bicubic"
                     ).squeeze(0)
 
-                _geom_label = None
-                if hasattr(self.video, "geom_uncertainty_labels"):
-                    _label = self.video.geom_uncertainty_labels[viewpoint.uid]
-                    if _label[0, 0].item() != -1.0:
-                        _geom_label = _label.clone()
                 current_uncertainty, loss_init = get_loss_mapping_uncertainty(
                     self.config["mapping"],
                     image,
@@ -1032,7 +1211,6 @@ class Mapper(object):
                     train_frac,
                     ssim_frac,
                     initialization=True,
-                    geom_label=_geom_label,
                 )
 
                 stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
@@ -1079,11 +1257,10 @@ class Mapper(object):
                 self.gaussians.optimizer.step()
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(self.iteration_count)
-                self.keyframe_optimizers.step()
-                self.keyframe_optimizers.zero_grad(set_to_none=True)
-                if self.uncertainty_aware:
-                    self.uncer_optimizer.step()
-                    self.uncer_optimizer.zero_grad(set_to_none=True)
+                if self.keyframe_optimizers is not None:
+                    self.keyframe_optimizers.step()
+                    self.keyframe_optimizers.zero_grad(set_to_none=True)
+                self._step_uncer_optimizer()
 
 
                 self.frame_count_log[kf_idx] += 1
@@ -1099,6 +1276,142 @@ class Mapper(object):
                 self.save_fig_everything(cur_idx, plot_dir, suffix)
 
         return render_pkg
+
+    def map_opt_octree(
+        self,
+        current_window,
+        iters: int = 15,
+        initialization: bool = False,
+        uniform_all: bool = False,
+    ):
+        viewpoint_stack, viewpoint_kf_idx_stack = [], []
+        for kf_idx, viewpoint in self.cameras.items():
+            if self.is_kf.get(kf_idx, False):
+                viewpoint_stack.append(viewpoint)
+                viewpoint_kf_idx_stack.append(kf_idx)
+
+        n_total = len(viewpoint_stack)
+        if n_total == 0 or iters <= 0:
+            return
+
+        cur_idx = (
+            current_window[np.array(current_window).argmax()]
+            if (current_window is not None and len(current_window) > 0)
+            else viewpoint_kf_idx_stack[-1]
+        )
+        if self.online_plotting and not initialization and not uniform_all:
+            plot_dir = self.save_dir + "/online_plots"
+            self.save_fig_everything(cur_idx, plot_dir, "_before_opt")
+
+        window_set = set(current_window) if current_window is not None else set()
+        n_win = sum(1 for kf_idx in viewpoint_kf_idx_stack if kf_idx in window_set)
+        n_hist = n_total - n_win
+
+        if uniform_all or initialization or n_win == 0 or n_hist == 0:
+            prob = np.full(n_total, 1.0 / n_total, dtype=np.float64)
+        else:
+            cur_window_prob = 0.5
+            prob = np.array(
+                [
+                    (cur_window_prob / n_win)
+                    if (kf_idx in window_set)
+                    else ((1.0 - cur_window_prob) / n_hist)
+                    for kf_idx in viewpoint_kf_idx_stack
+                ],
+                dtype=np.float64,
+            )
+            prob /= prob.sum()
+
+        iterator = tqdm(range(iters)) if (uniform_all and iters >= 50) else range(iters)
+        for cur_iter in iterator:
+            self.iteration_count += 1
+
+            if self.gaussians.optimizer is not None:
+                self.gaussians.optimizer.zero_grad(set_to_none=True)
+            if self.keyframe_optimizers is not None and not initialization:
+                self.keyframe_optimizers.zero_grad(set_to_none=True)
+            if self.uncertainty_aware:
+                self.uncer_optimizer.zero_grad(set_to_none=True)
+
+            cam_idx = int(np.random.choice(n_total, p=prob))
+            viewpoint = viewpoint_stack[cam_idx]
+            kf_idx = viewpoint_kf_idx_stack[cam_idx]
+
+            render_pkg = self._render(viewpoint, render_features=self.uncertainty_aware)
+            if self.uncertainty_aware and viewpoint.features is not None:
+                feat_16 = getattr(viewpoint, "feat_16", None)
+                if feat_16 is None:
+                    feat_16 = self.gaussians.project_features(viewpoint.features)
+                    viewpoint.feat_16 = feat_16
+            else:
+                feat_16 = None
+
+            _, loss_mapping = get_loss_octree_mapping(
+                self.config["mapping"],
+                render_pkg,
+                viewpoint,
+                feat_16,
+                self.uncer_network if self.uncertainty_aware else None,
+                initialization=initialization,
+                polish_rgb=True,
+            )
+
+            # DINO variance regularization every 5th iter
+            if self.uncertainty_aware and (cur_iter % 5 == 0):
+                stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
+                reg_mult = self.config["mapping"]["uncertainty_params"]["reg_mult"]
+                reg_feats = [
+                    viewpoint_stack[reg_idx].features.to(self.device)
+                    for reg_idx in range(max(0, cam_idx - 2), min(n_total, cam_idx + 3))
+                    if viewpoint_stack[reg_idx].features is not None
+                ]
+                if len(reg_feats) > 0:
+                    feat_dim = reg_feats[0].shape[-1]
+                    flat_feats = torch.stack(reg_feats).view(-1, feat_dim)
+                    num_samples = min(
+                        max(16, flat_feats.shape[0] // (stride ** 4)),
+                        flat_feats.shape[0],
+                    )
+                    perm = torch.randperm(flat_feats.shape[0], device=self.device)[
+                        :num_samples
+                    ]
+                    sampled_feature = flat_feats[perm].unsqueeze(0)
+                    sampled_uncer, _ = self.uncer_network(sampled_feature)
+                    loss_mapping = (
+                        loss_mapping
+                        + reg_mult
+                        * map_utils.compute_dino_regularization_loss(
+                            sampled_uncer, sampled_feature
+                        )
+                    )
+
+            if loss_mapping.requires_grad:
+                loss_mapping.backward()
+                with torch.no_grad():
+                    if self.gaussians.optimizer is not None:
+                        self.gaussians.optimizer.step()
+                        self.gaussians.optimizer.zero_grad(set_to_none=True)
+                    if self.keyframe_optimizers is not None and not initialization:
+                        self.keyframe_optimizers.step()
+                        self.keyframe_optimizers.zero_grad(set_to_none=True)
+                    self._step_uncer_optimizer()
+
+            self.frame_count_log[kf_idx] = self.frame_count_log.get(kf_idx, 0) + 1
+
+        if (
+            current_window is not None
+            and len(current_window) > 0
+            and not initialization
+            and not uniform_all
+        ):
+            self._update_occ_aware_visibility(current_window)
+
+        if self.online_plotting and not initialization and not uniform_all:
+            plot_dir = self.save_dir + "/online_plots"
+            self.save_fig_everything(cur_idx, plot_dir, "_after_opt")
+
+        if self.vis_uncertainty_online and not initialization and not uniform_all:
+            self._vis_uncertainty_mask_all()
 
     def map_opt_online(self, current_window, iters=1):
         if len(current_window) == 0:
@@ -1117,22 +1430,24 @@ class Mapper(object):
                 viewpoint_stack.append(viewpoint)
                 viewpoint_kf_idx_stack.append(kf_idx)
 
-        # We set the current frame to be chosen by prob at least 50%
-        # and the rest frame evenly distribute the remaining prob
-        cur_window_prob = 0.5
-        prob = np.full(
-            len(viewpoint_stack),
-            (1 - cur_window_prob)
-            * iters
-            / (len(viewpoint_stack) - len(current_window)),
-        )
-        assert viewpoint_kf_idx_stack[-1] == cur_idx
-        if len(current_window) <= len(viewpoint_stack) / 2.0:
-            for view_idx in range(len(viewpoint_kf_idx_stack)):
-                kf_idx = viewpoint_kf_idx_stack[view_idx]
-                if kf_idx in current_window:
-                    prob[view_idx] = cur_window_prob * iters / (len(current_window))
-        prob /= prob.sum()
+        n_total = len(viewpoint_stack)
+        window_set = set(current_window)
+        n_win = sum(1 for kf_idx in viewpoint_kf_idx_stack if kf_idx in window_set)
+        n_hist = n_total - n_win
+        if n_win == 0 or n_hist == 0:
+            prob = np.full(n_total, 1.0 / n_total, dtype=np.float64)
+        else:
+            cur_window_prob = 0.5
+            prob = np.array(
+                [
+                    (cur_window_prob / n_win)
+                    if (kf_idx in window_set)
+                    else ((1.0 - cur_window_prob) / n_hist)
+                    for kf_idx in viewpoint_kf_idx_stack
+                ],
+                dtype=np.float64,
+            )
+            prob /= prob.sum()
 
         for cur_iter in range(iters):
             self.iteration_count += 1
@@ -1175,35 +1490,18 @@ class Mapper(object):
                 train_frac = self.uncer_params["train_frac_fix"]
                 ssim_frac = self.uncer_params["train_frac_fix"]
 
-
-                _geom_label = None
-                if hasattr(self.video, "geom_uncertainty_labels"):
-                    _label = self.video.geom_uncertainty_labels[viewpoint_kf_idx_stack[cam_idx]]
-                    
-                    # ── Option B: Active Window Exclusion (Maturity Gating) ──
-                    # We ONLY distill if the frame has completely exited the Tracker's active 
-                    # optimization window (~25 frames). This shields the Mapper from early, erratic 
-                    # geometric masks caused by poor initial poses, ensuring it learns strictly 
-                    # from 100% frozen, perfectly converged ground-truth quality labels.
-                    kf_idx_cur = viewpoint_kf_idx_stack[cam_idx]
-                    maturity_gating = self.config['mapping']['uncertainty_params'].get('maturity_gating', 25)
-                    is_mature = kf_idx_cur < self.video.counter.value - maturity_gating
-                    
-                    if _label[0, 0].item() != -1.0 and is_mature and self.video.is_initialized_fully:
-                        _geom_label = _label.clone()
                 (
                     current_uncertainty,
                     current_loss_mapping,
                 ) = get_loss_mapping_uncertainty(
                     self.config["mapping"],
-                    (torch.exp(viewpoint.exposure_a)) * image + viewpoint.exposure_b,
+                    image,
                     depth,
                     viewpoint,
                     opacity,
                     self.uncer_network,
                     train_frac,
                     ssim_frac,
-                    geom_label=_geom_label,
                 )
                 loss_mapping += current_loss_mapping
 
@@ -1283,11 +1581,10 @@ class Mapper(object):
                 self.gaussians.optimizer.step()
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(self.iteration_count)
-                self.keyframe_optimizers.step()
-                self.keyframe_optimizers.zero_grad(set_to_none=True)
-                if self.uncertainty_aware:
-                    self.uncer_optimizer.step()
-                    self.uncer_optimizer.zero_grad(set_to_none=True)
+                if self.keyframe_optimizers is not None:
+                    self.keyframe_optimizers.step()
+                    self.keyframe_optimizers.zero_grad(set_to_none=True)
+                self._step_uncer_optimizer()
 
 
             self.frame_count_log[viewpoint_kf_idx_stack[cam_idx]] += 1
@@ -1305,16 +1602,29 @@ class Mapper(object):
 
     def final_refine(self, iters=26000):
         self.printer.print("Starting final refinement", FontColor.MAPPER)
-        
-        # Boost mapping MLP learning rate for offline global optimization
-        # if self.uncertainty_aware and self.uncer_optimizer is not None:
-        #     self.printer.print("Remove tracker conditioning", FontColor.MAPPER)
-            # for param_group in self.uncer_optimizer.param_groups:
-            #     param_group['gamma'] = 2.0
-            #     param_group['distill_loss'] = 0.01
 
         # Do final update of depths and poses
         self._update_keyframes_from_frontend()
+
+        if self.use_octree:
+            all_valid_kfs = [
+                kf_idx for kf_idx in self.cameras.keys() if self.is_kf.get(kf_idx, False)
+            ]
+            self._rebuild_keyframe_optimizers(all_valid_kfs)
+            self.map_opt_octree(
+                self.current_window,
+                iters=self.octree_final_iters,
+                initialization=False,
+                uniform_all=True,
+            )
+            if self.vis_uncertainty_online:
+                self._vis_uncertainty_mask_all(is_final=True)
+            if self.config["gui"] and len(self.current_window) > 0:
+                self._send_to_gui(
+                    self.current_window[np.array(self.current_window).argmax()]
+                )
+            self.printer.print("Final refinement done", FontColor.MAPPER)
+            return
 
         random_viewpoint_stack, random_viewpoint_kf_idx_stack = [], []
         for kf_idx, viewpoint in self.cameras.items():
@@ -1371,12 +1681,6 @@ class Mapper(object):
                 train_frac = self.uncer_params["train_frac_fix"]
                 ssim_frac = self.uncer_params["train_frac_fix"]
 
-
-                _geom_label = None
-                if hasattr(self.video, "geom_uncertainty_labels"):
-                    _label = self.video.geom_uncertainty_labels[random_viewpoint_kf_idx_stack[rand_idx]]
-                    if _label[0, 0].item() != -1.0:
-                        _geom_label = _label.clone()
                 (
                     current_uncertainty,
                     loss_mapping_this_frame,
@@ -1389,7 +1693,6 @@ class Mapper(object):
                     self.uncer_network,
                     train_frac,
                     ssim_frac,
-                    geom_label=_geom_label,
                 )
                 loss_mapping += loss_mapping_this_frame
 
@@ -1439,11 +1742,10 @@ class Mapper(object):
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(self.iteration_count)
                 # Optimize the exposure compensation
-                self.keyframe_optimizers.step()
-                self.keyframe_optimizers.zero_grad(set_to_none=True)
-                if self.uncertainty_aware:
-                    self.uncer_optimizer.step()
-                    self.uncer_optimizer.zero_grad(set_to_none=True)
+                if self.keyframe_optimizers is not None:
+                    self.keyframe_optimizers.step()
+                    self.keyframe_optimizers.zero_grad(set_to_none=True)
+                self._step_uncer_optimizer()
 
 
             for kf_idx in random_viewpoint_kf_idxs:
@@ -1516,10 +1818,14 @@ class Mapper(object):
         Compute the uncertainty for a given viewpoint without gradient computation.
         Returns (stm, ltm) all as resized, adjusted tensors.
         """
+        target_shape = (viewpoint.image_height, viewpoint.image_width)
+        if not self.uncertainty_aware or viewpoint.features is None:
+            ones = torch.ones(target_shape, dtype=torch.float32, device=self.device)
+            return ones, ones
+
         features = viewpoint.features.to(self.device)
         train_frac = self.uncer_params["train_frac_fix"]
         data_rate = 1 + map_utils.compute_bias_factor(train_frac, 0.8)
-        target_shape = (viewpoint.image_height, viewpoint.image_width)
 
         def _process(raw):
             raw = torch.clip(raw, min=0.1) + 1e-3
@@ -1527,16 +1833,17 @@ class Mapper(object):
             adjusted = (resized - 0.1) * data_rate + 0.1
             return adjusted ** 2
 
-        with Lock():
+        with getattr(self.video, "uncer_lock", Lock()):
             u_fast, _ = self.uncer_network(features)
             stm = _process(u_fast)
-            # Read the actual BA weights (uncertainties_inv) which range from 0.01 (dynamic) to 1.0 (static)
-            w_uncer = self.video.uncertainties_inv[viewpoint.uid].to(self.device)
-            # Invert the weight so that it visualizes like an uncertainty map:
-            # 1.0 (Safe background) -> 0.0 (Blue)
-            # 0.01 (Dynamic object) -> 0.99 (Red)
-            ltm_raw = 1.0 - w_uncer
-            ltm = map_utils.resample_tensor_to_shape(ltm_raw, target_shape)
+            uncer_inv = getattr(self.video, "uncertainties_inv", None)
+            if uncer_inv is not None:
+                # Read the actual BA weights (uncertainties_inv) which range from 0.01 (dynamic) to 1.0 (static)
+                w_uncer = uncer_inv[viewpoint.uid].to(self.device)
+                ltm_raw = 1.0 - w_uncer
+                ltm = map_utils.resample_tensor_to_shape(ltm_raw, target_shape)
+            else:
+                ltm = torch.zeros(target_shape, dtype=torch.float32, device=self.device)
 
         return stm, ltm
 
@@ -1558,9 +1865,7 @@ class Mapper(object):
         """
         viewpoint = self.cameras[keyframe_idx]
         if precomputed_render is None:
-            render_pkg = render(
-                viewpoint, self.gaussians, self.pipeline_params, self.background
-            )
+            render_pkg = self._render(viewpoint, render_features=False)
         else:
             render_pkg = precomputed_render
         (rendered_img, rendered_depth,) = (
@@ -1707,9 +2012,7 @@ class Mapper(object):
         
         for kf_idx in self.video_idxs:
             viewpoint = self.cameras[kf_idx]
-            render_pkg = render(
-                viewpoint, self.gaussians, self.pipeline_params, self.background
-            )
+            render_pkg = self._render(viewpoint, render_features=False)
             rendered_img = torch.clamp(render_pkg["render"].detach(), 0.0, 1.0)
             gt_image = viewpoint.original_image
             
@@ -1874,7 +2177,6 @@ class Mapper(object):
         import numpy as np
         import torch
         import imgviz
-        from thirdparty.gaussian_splatting.gaussian_renderer import render
         from src.utils.camera_utils import Camera
         from src.utils.datasets import load_img_feature
         
@@ -1891,12 +2193,23 @@ class Mapper(object):
 
         # 3. Load features
         load_feature_suffix = "full" if self.config["mapping"]["full_resolution"] else ""
-        try:
-            features = load_img_feature(
-                frame_idx, self.save_dir, suffix=load_feature_suffix
-            ).to(self.device)
-        except Exception:
-            features = None
+        features = None
+        dino_shared = getattr(self.video, "dino_feats", None)
+        if (
+            not self.config["mapping"]["full_resolution"]
+            and dino_shared is not None
+            and video_idx < dino_shared.shape[0]
+        ):
+            cached_feat = dino_shared[video_idx]
+            if bool(cached_feat.any()):
+                features = cached_feat.clone().to(self.device)
+        if features is None:
+            try:
+                features = load_img_feature(
+                    frame_idx, self.save_dir, suffix=load_feature_suffix
+                ).to(self.device)
+            except Exception:
+                features = None
 
         camera_data = {
             "idx": video_idx,
@@ -1932,7 +2245,7 @@ class Mapper(object):
         spectator_camera.update_RT(spectator_camera.R_gt, spectator_camera.T_gt)
         
         with torch.no_grad():
-            spectator_render = render(spectator_camera, self.gaussians, self.pipeline_params, self.background)["render"]
+            spectator_render = self._render(spectator_camera, render_features=False)["render"]
             
         spec_img = spectator_render.detach().cpu().permute(1, 2, 0).numpy()
         spec_img = (np.clip(spec_img, 0, 1) * 255).astype(np.uint8)
@@ -2003,7 +2316,7 @@ class Mapper(object):
 
         # --- EGOCENTRIC 2x2 GRID (RIGHT SIDE) ---
         with torch.no_grad():
-            render_pkg = render(camera, self.gaussians, self.pipeline_params, self.background)
+            render_pkg = self._render(camera, render_features=False)
         rendered_image = render_pkg["render"]
 
         gt_img = gt_color.cpu().permute(1, 2, 0).numpy()

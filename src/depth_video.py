@@ -13,7 +13,6 @@ import src.geom.projective_ops as pops
 from src.utils.common import align_scale_and_shift
 from src.utils.Printer import FontColor
 from src.utils.dyn_uncertainty import mapping_utils as map_utils
-from src.utils.dyn_uncertainty.mapping_utils import compute_dino_regularization_loss
 
 
 class DepthVideo:
@@ -27,6 +26,8 @@ class DepthVideo:
         wd = cfg['cam']['W_out']
         self.wd = wd
         self.counter = Value('i', 0) # current keyframe count
+        self.uncer_lock = Lock()
+        self.munet_version = Value('i', 0)
         buffer = cfg['tracking']['buffer']
         self.printer = printer
         self.metric_depth_reg = cfg['tracking']['backend']['metric_depth_reg'] and cfg['tracking'].get('use_metric_depth', True)
@@ -78,17 +79,17 @@ class DepthVideo:
             if self.cfg["mono_prior"]["feature_extractor"] not in ["dinov2_reg_small_fine", "dinov2_small_fine","dinov2_vits14", "dinov2_vits14_reg"]:
                 raise ValueError("You are using a new feature extractor, make sure the downsample factor is 14")
             
-            # The followings are in cpu to save memory
+            # CPU shared DINO features [buffer, H//14, W//14, C] for Mapper;
+            # pre-L2-normalized FP16 GPU features [buffer, C, H//8, W//8] for Tracker SCE & TUA.
             self.dino_feats = torch.zeros(buffer, ht//14, wd//14, n_features, device='cpu', dtype=torch.float).share_memory_()
-            self.dino_feats_resize = torch.zeros(buffer, n_features, ht//self.down_scale, wd//self.down_scale, device='cpu', dtype=torch.float).share_memory_()
+            self.dino_feats_resize = torch.zeros(buffer, n_features, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float16).share_memory_()
             self.uncertainties_inv = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             self.mapping_uncertainties_inv = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
-            
+            self._uncertainty_initialized = torch.zeros(buffer, dtype=torch.bool).share_memory_()
 
-            
-            self.geom_uncertainty_labels = -1.0 * torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             self._sce_ba_call_count = 0
             self._sce_new_frame_pending = False
+            self._synced_munet_version = -1
             
             self.use_sce_init_gate = cfg['tracking']["uncertainty_params"].get('use_sce_init_gate', False)
             self.cached_sce_f = None
@@ -126,6 +127,10 @@ class DepthVideo:
     def get_lock(self):
         return self.counter.get_lock()
 
+    def increment_munet_version(self):
+        with self.munet_version.get_lock():
+            self.munet_version.value += 1
+
     def __item_setter(self, index, item):
         if isinstance(index, int) and index >= self.counter.value:
             self.counter.value = index + 1
@@ -144,10 +149,11 @@ class DepthVideo:
 
 
         if item[4] is not None:
-            mono_depth = item[4][self.slice_h,self.slice_w]
-            self.mono_disps[index] = torch.where(mono_depth>0, 1.0/mono_depth, 0)
-            self.mono_disps_up[index] = torch.where(item[4]>0, 1.0/item[4], 0)
-            # self.disps[index] = torch.where(mono_depth>0, 1.0/mono_depth, 0)
+            max_mono_depth = self.cfg['tracking'].get('max_mono_depth', 80.0)
+            mono_depth = item[4][..., self.slice_h, self.slice_w]
+            self.mono_disps[index] = torch.where(mono_depth > 0, 1.0 / mono_depth, 0)
+            self.mono_disps_up[index] = torch.where(item[4] > 0, 1.0 / item[4], 0)
+            self.mono_disps_mask_up[index] = ((item[4] > 0) & (item[4] <= max_mono_depth)).to(self.device)
 
         if item[5] is not None:
             self.intrinsics[index] = item[5]
@@ -164,14 +170,23 @@ class DepthVideo:
         if len(item) > 9 and item[9] is not None:
             self.dino_feats[index] = item[9].cpu()
 
-            if len(item[9].shape) == 3:
-                self.dino_feats_resize[index] = F.interpolate(item[9].permute(2,0,1).unsqueeze(0),
-                                                            self.disps.shape[-2:], 
-                                                            mode='bilinear').squeeze().cpu()
+            feat_gpu = item[9].to(device=self.device, dtype=torch.float32)
+            if feat_gpu.dim() == 3:
+                feat_nchw = feat_gpu.permute(2, 0, 1).unsqueeze(0)
             else:
-                self.dino_feats_resize[index] = F.interpolate(item[9].permute(0,3,1,2),
-                                                            self.disps.shape[-2:], 
-                                                            mode='bilinear').cpu()
+                feat_nchw = feat_gpu.permute(0, 3, 1, 2)
+            feat_resized = F.interpolate(
+                feat_nchw,
+                size=self.disps.shape[-2:],
+                mode='bilinear',
+                align_corners=False,
+            )
+            feat_resized = feat_resized / feat_resized.norm(p=2, dim=1, keepdim=True).clamp_min(1e-6)
+            if feat_gpu.dim() == 3:
+                feat_resized = feat_resized.squeeze(0)
+            self.dino_feats_resize[index] = feat_resized.to(dtype=torch.float16)
+            if hasattr(self, '_uncertainty_initialized'):
+                self._uncertainty_initialized[index] = False
 
     def __setitem__(self, index, item):
         with self.get_lock():
@@ -330,6 +345,9 @@ class DepthVideo:
             if j not in jj:
                 jj = torch.cat((jj, j.unsqueeze(0).to(jj.device)))
 
+        if jj.shape[0] == 0:
+            return
+
         ii = torch.tensor(idx).repeat(jj.shape[0])
 
         # all frames share the same intrinsics
@@ -351,14 +369,14 @@ class DepthVideo:
         valid_mask = (x1_rounded[..., 1] >= 0) & (x1_rounded[..., 1] < x1.shape[2]) & \
                     (x1_rounded[..., 0] >= 0) & (x1_rounded[..., 0] < x1.shape[3]) & (x1[...,2]>0)
 
-        # We need jj features. jj is a tensor of indices.
-        # feats_jj shape: [E, 384, H_feat, W_feat]
+        # Normalize reference features [E, 384, H_feat, W_feat]
         feats_jj = self.dino_feats[jj.cpu()].permute(0, 3, 1, 2).contiguous().to(self.device)
         feats_jj.div_(feats_jj.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12))
-        
-        # We need ii features. ii is idx repeated E times.
-        feats_ii = self.dino_feats[ii.cpu()].permute(0, 3, 1, 2).contiguous().to(self.device)
-        feats_ii.div_(feats_ii.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12))
+
+        # Normalize current keyframe feature once and broadcast across E edges
+        feat_i = self.dino_feats[idx].permute(2, 0, 1).unsqueeze(0).contiguous().to(self.device)
+        feat_i.div_(feat_i.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12))
+        feats_ii = feat_i.expand(len(jj), -1, -1, -1)
 
         # x1 is [1, E, H_full, W_full, 3] -> [E, H_full, W_full, 3]
         x1_b = x1[0].contiguous()
@@ -402,9 +420,6 @@ class DepthVideo:
             
             ones_inacc = torch.ones_like(valid_y[~correct_mask], dtype=inaccurate_count.dtype)
             inaccurate_count.index_put_((valid_y[~correct_mask], valid_x[~correct_mask]), ones_inacc, accumulate=True)
-
-        # Clean the gpu memory
-        torch.cuda.empty_cache()
 
         self.mono_disps_mask_up[idx][(accurate_count<=1)&(inaccurate_count>0)&(self.mono_disps_up[idx]>0)] = False
         
@@ -473,218 +488,129 @@ class DepthVideo:
             
             self.disps.clamp_(min=1e-5)
 
-            # ── Semantic Consistency Error (SCE) via DINOv2 Warping ──
-            if self.uncertainty_aware:
+            # ── Semantic Consistency Error (SCE) & Tracker Uncertainty Adaptation (TUA) ──
+            if self.uncertainty_aware and not global_ba and not motion_only:
+                sce_stride = max(1, int(self.cfg['tracking']['uncertainty_params'].get('sce_stride', 2)))
+                _run_sce = self._sce_new_frame_pending or (self._sce_ba_call_count % sce_stride == 0)
+                self._sce_ba_call_count += 1
 
-                _run_sce = not global_ba and not motion_only
                 if _run_sce:
-                    self._sce_ba_call_count = 0
                     self._sce_new_frame_pending = False
                     with torch.no_grad():
-                        # We consider ALL edges (both active and inactive) passed to ba()
                         window_mask = (ii >= 0) & (jj >= 0) & (ii < t1) & (jj < t1)
-                        ii_active = ii[window_mask]
-                        jj_active = jj[window_mask]
-                        
-                        if len(ii_active) > 0:
-                            gap = (ii_active - jj_active).abs()
-                            # temporal_gap_mask = (gap >= self.SCE_MIN_GAP)
+                        ii_filtered = ii[window_mask]
+                        jj_filtered = jj[window_mask]
 
-                            ii_filtered = ii_active
-                            jj_filtered = jj_active
-                        else:
-                            ii_filtered = torch.empty(0, dtype=torch.long, device=self.device)
-                            jj_filtered = torch.empty(0, dtype=torch.long, device=self.device)
-
-
-                        if len(ii_filtered) == 0 or self.dino_feats_resize is None:
-                            pass
-                        else:
+                        if len(ii_filtered) > 0 and self.dino_feats_resize is not None:
                             W_s = self.wd // self.down_scale
                             H_s = self.ht // self.down_scale
 
-                            # ── Condition 2: Geometric Validity ──
-                            # Re-project source pixels into 3D and warp into target frame.
-                            # We need the 3D point in the target frame (X1) to check
-                            # the MIN_DEPTH condition.  We replicate the projective ops
-                            # inline so we can access the intermediate Z value.
-                            MIN_DEPTH_SCE = 0.25
-
-                            # Lift source pixels to 3D: X0 = [X, Y, 1, disp] in source cam
-                            X0, _ = pops.iproj(
-                                self.disps[None, ii_filtered],
-                                self.intrinsics[None, ii_filtered],
-                            )  # [1, E_f, H_s, W_s, 4]
-
-                            # Relative pose: T_jj * T_ii^{-1}
-                            poses_se3 = lietorch.SE3(self.poses[None])
-                            Gij = poses_se3[:, jj_filtered] * poses_se3[:, ii_filtered].inv()
-                            # Perturb self-edges to prevent zero-division
-                            Gij.data[:, ii_filtered == jj_filtered] = torch.as_tensor(
-                                [-0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], device=self.device
-                            )
-
-                            # Apply rigid transform: X1 = Gij * X0  [1, E_f, H_s, W_s, 4]
-                            X1, _ = pops.actp(Gij, X0)
-
-                            # Project X1 into target image: x1  [1, E_f, H_s, W_s, 2]
-                            x1, _ = pops.proj(X1, self.intrinsics[None, jj_filtered])
-
-                            X1 = X1.squeeze(0)  # [E_f, H_s, W_s, 4]
-                            x1 = x1.squeeze(0)  # [E_f, H_s, W_s, 2]
-
-                            # Z-depth in the target camera frame
-                            Z_target = X1[..., 2]  # [E_f, H_s, W_s]
-
-                            # Pixel-level geometric validity: depth floor + image boundary
-                            u = x1[..., 0]  # x-coord in target image
-                            v = x1[..., 1]  # y-coord in target image
-                            geom_valid = (
-                                (Z_target >= MIN_DEPTH_SCE) &
-                                (u >= 0.0) & (u <= W_s - 1.0) &
-                                (v >= 0.0) & (v <= H_s - 1.0)
-                            )  # [E_f, H_s, W_s]
-
-                            # Build normalized grid for grid_sample from the projected coords
-                            # (reuse x1 which is already in pixel-space)
-                            grid = x1.clone()  # [E_f, H_s, W_s, 2]
-                            grid[..., 0] = 2.0 * grid[..., 0] / (W_s - 1) - 1.0
-                            grid[..., 1] = 2.0 * grid[..., 1] / (H_s - 1) - 1.0
-                            
-                            jj_cpu = jj_filtered.cpu()
-                            ii_cpu = ii_filtered.cpu()
-
-                            # Chunk the edge processing to avoid OOM from E copies of 384-dim features
-                            chunk_size = 200
-                            sce_f_list = []
-                            for start_idx in range(0, len(ii_filtered), chunk_size):
-                                end_idx = min(start_idx + chunk_size, len(ii_filtered))
-                                jj_chunk = jj_cpu[start_idx:end_idx]
-                                ii_chunk = ii_cpu[start_idx:end_idx]
-                                
-                                feats_jj_chunk = self.dino_feats_resize[jj_chunk].contiguous().to(self.device)
-                                feats_ii_chunk = self.dino_feats_resize[ii_chunk].contiguous().to(self.device)
-
-                                feats_jj_chunk.div_(feats_jj_chunk.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12))
-                                feats_ii_chunk.div_(feats_ii_chunk.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12))
-
-                                grid_chunk = grid[start_idx:end_idx]
-                                geom_valid_chunk = geom_valid[start_idx:end_idx]
-
-                                sce_f_chunk = mfc_backends.sce_feature_warp(
-                                    feats_ii_chunk, feats_jj_chunk, grid_chunk, geom_valid_chunk
+                            poses_se3 = lietorch.SE3(self.poses)
+                            Gij = poses_se3[jj_filtered] * poses_se3[ii_filtered].inv()
+                            self_edges = (ii_filtered == jj_filtered)
+                            if self_edges.any():
+                                Gij.data[self_edges] = torch.as_tensor(
+                                    [-0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                                    dtype=Gij.data.dtype,
+                                    device=self.device,
                                 )
-                                sce_f_list.append(sce_f_chunk)
-                            
-                            sce_f = torch.cat(sce_f_list, dim=0)
+
+                            if hasattr(mfc_backends, 'sce_indexed_warp'):
+                                sce_f, geom_valid = mfc_backends.sce_indexed_warp(
+                                    self.dino_feats_resize,
+                                    self.disps,
+                                    Gij.data,
+                                    self.intrinsics[0],
+                                    ii_filtered,
+                                    jj_filtered,
+                                )
+                            else:
+                                MIN_DEPTH_SCE = 0.25
+                                X0, _ = pops.iproj(
+                                    self.disps[None, ii_filtered],
+                                    self.intrinsics[None, ii_filtered],
+                                )
+                                X1, _ = pops.actp(lietorch.SE3(Gij.data[None]), X0)
+                                x1, _ = pops.proj(X1, self.intrinsics[None, jj_filtered])
+                                X1 = X1.squeeze(0)
+                                x1 = x1.squeeze(0)
+
+                                disp_src = self.disps[ii_filtered]
+                                Z_target = X1[..., 2] / disp_src.clamp_min(1e-5)
+                                u_coord = x1[..., 0]
+                                v_coord = x1[..., 1]
+                                geom_valid = (
+                                    (disp_src > 1e-5) &
+                                    (Z_target >= MIN_DEPTH_SCE) &
+                                    (u_coord >= 0.0) & (u_coord <= W_s - 1.0) &
+                                    (v_coord >= 0.0) & (v_coord <= H_s - 1.0)
+                                )
+
+                                grid = x1.clone()
+                                grid[..., 0] = 2.0 * grid[..., 0] / (W_s - 1) - 1.0
+                                grid[..., 1] = 2.0 * grid[..., 1] / (H_s - 1) - 1.0
+
+                                chunk_size = 200
+                                sce_f_list = []
+                                for start_idx in range(0, len(ii_filtered), chunk_size):
+                                    end_idx = min(start_idx + chunk_size, len(ii_filtered))
+                                    feats_ii_chunk = self.dino_feats_resize[ii_filtered[start_idx:end_idx]].float()
+                                    feats_jj_chunk = self.dino_feats_resize[jj_filtered[start_idx:end_idx]].float()
+                                    sce_f_chunk = mfc_backends.sce_feature_warp(
+                                        feats_ii_chunk,
+                                        feats_jj_chunk,
+                                        grid[start_idx:end_idx],
+                                        geom_valid[start_idx:end_idx],
+                                    )
+                                    sce_f_list.append(sce_f_chunk)
+                                sce_f = torch.cat(sce_f_list, dim=0)
 
                             if self.use_sce_init_gate and not self.is_initialized_fully:
                                 self.cached_sce_f = sce_f.detach().clone()
                                 self.cached_ii_filtered = ii_filtered.clone()
                                 self.cached_jj_filtered = jj_filtered.clone()
 
-                            with torch.enable_grad():
-                                # Train the tracker dynamically after Stage 1
-                                if hasattr(self, 'tracker_net') and len(ii_filtered) > 0 and self.is_initialized:
-                                    
-                                    if self.use_lora and self.cfg['tracking']['uncertainty_params'].get('freeze_base', True):
-                                        import copy
-                                        self.tracker_net.base_net = copy.deepcopy(self.uncer_network.net_fast)
-                                        self.tracker_net.base_net.requires_grad_(False)
-                                        self.tracker_net.base_net.eval()
+                            if hasattr(self, 'tracker_net') and self.is_initialized:
+                                if (
+                                    self.use_lora
+                                    and self.cfg['tracking']['uncertainty_params'].get('freeze_base', True)
+                                    and self._synced_munet_version != self.munet_version.value
+                                ):
+                                    with self.uncer_lock:
+                                        self.tracker_net.sync_base_weights(self.uncer_network.net_fast)
+                                        self._synced_munet_version = self.munet_version.value
 
-                                    self.tracker_net.train()
-                                    unique_srcs = torch.unique(ii_filtered)
-                                    
-                                    if len(unique_srcs) > 0:
-                                        feats_b = self.dino_feats_resize[unique_srcs.cpu()].to(self.device)
-                                        feats_bhwc = feats_b.permute(0, 2, 3, 1)  # [N, H, W, C]
-                                        u_finals_b = self.tracker_net(feats_bhwc) # [N, H_s, W_s]
-                                        
-                                        total_loss = 0.0
-                                        for batch_idx, src_idx in enumerate(unique_srcs):
-                                            edge_mask = (ii_filtered == src_idx)
-                                            u_final = u_finals_b[batch_idx]
-                                            
-                                            sce_src = sce_f[edge_mask]
-                                            valid_src = geom_valid[edge_mask]
-                                            u_final_b = u_final.unsqueeze(0)
-                                            
-                                            L_obs = (sce_src / (u_final_b**2 + 1e-6)) + torch.log(u_final_b + 1e-6)
-                                            nll = L_obs * valid_src
-                                            n_valid = valid_src.sum().clamp(min=1.0)
-                                            total_loss += nll.sum() / n_valid
-                                            
-                                        # L2 weight decay on the A,B matrices acts as the native regularizer against the mapper.
-                                        self.tracker_optimizer.zero_grad()
+                                unique_srcs, inv_idx = torch.unique(ii_filtered, return_inverse=True)
+                                if len(unique_srcs) > 0:
+                                    n_unique = len(unique_srcs)
+                                    valid_f = geom_valid.float()
+                                    S_sum = torch.zeros((n_unique, H_s, W_s), dtype=torch.float32, device=self.device)
+                                    V_cnt = torch.zeros((n_unique, H_s, W_s), dtype=torch.float32, device=self.device)
+                                    S_sum.index_add_(0, inv_idx, sce_f * valid_f)
+                                    V_cnt.index_add_(0, inv_idx, valid_f)
+                                    feats_bhwc = self.dino_feats_resize[unique_srcs].float().permute(0, 2, 3, 1)
+
+                                    with torch.enable_grad():
+                                        self.tracker_net.train()
+                                        u = self.tracker_net(feats_bhwc)
+                                        total_loss = (
+                                            (S_sum / (u ** 2 + 1e-6) + V_cnt * torch.log(u + 1e-6)).sum(dim=(1, 2))
+                                            / V_cnt.sum(dim=(1, 2)).clamp_min(1.0)
+                                        ).sum()
+                                        self.tracker_optimizer.zero_grad(set_to_none=True)
                                         total_loss.backward()
                                         self.tracker_optimizer.step()
-                                        
+
                                     self.tracker_net.eval()
                                     self._tracker_net_trained = True
 
-                                    # Experience Replay: save geometric pseudo-labels and immediate inference
-                                    if hasattr(self, 'geom_uncertainty_labels') and len(unique_srcs) > 0:
-                                        with torch.no_grad():
-                                            # --- BATCHED FORWARD PASS (INFERENCE) ---
-                                            # We re-run batched inference in eval() mode just to be structurally safe
-                                            u_finals_eval = self.tracker_net(feats_bhwc)
-                                            
-                                            m_scale = 45.0
-                                            c_scale = 35.5
-                                            u_finals_scaled = torch.clamp(m_scale * u_finals_eval - c_scale, min=0.1)
-                                            w_uncers = torch.clamp(0.5 / (u_finals_scaled**2 + 1e-6), min=0.01, max=1.0)
-                                            
-                                            for batch_idx, src_idx in enumerate(unique_srcs):
-                                                src = src_idx.item()
-                                                self.geom_uncertainty_labels[src] = u_finals_eval[batch_idx]
-                                                self.uncertainties_inv[src] = w_uncers[batch_idx]
-
-
-
-                                                # # Visualization Hook for Convergence Timeline
-                                                # target_keyframes = [i for i in range(30,40,1)] # Edit this list to specify which keyframes to visualize
-                                                # if src in target_keyframes:
-                                                #     if not hasattr(self, 'uncer_history'):
-                                                #         self.uncer_history = {}
-                                                #     if not hasattr(self, 'ba_calls_per_frame'):
-                                                #         self.ba_calls_per_frame = {}
-                                                    
-                                                #     if src not in self.ba_calls_per_frame:
-                                                #         self.ba_calls_per_frame[src] = 0
-                                                #         self.uncer_history[src] = []
-                                                        
-                                                #     if self.ba_calls_per_frame[src] < 15:
-                                                #         tracking_uncer_map = (1.0 - w_uncers[batch_idx]).clone().cpu().numpy()
-                                                #         self.uncer_history[src].append(tracking_uncer_map)
-                                                #         self.ba_calls_per_frame[src] += 1
-                                                        
-                                                #         if self.ba_calls_per_frame[src] == 15:
-                                                #             import matplotlib.pyplot as plt
-                                                #             import os
-                                                            
-                                                #             save_dir = os.path.join(self.output, "tracker_convergence_vis")
-                                                #             os.makedirs(save_dir, exist_ok=True)
-                                                            
-                                                #             # 1 RGB image + 8 iterations (0,2,4,6,8,10,12,14)
-                                                #             fig, axs = plt.subplots(1, 9, figsize=(32, 2))
-                                                            
-                                                #             # Plot RGB Image
-                                                #             rgb_img = self.images[src].permute(1, 2, 0).cpu().numpy()
-                                                #             rgb_img = (rgb_img - rgb_img.min()) / (rgb_img.max() - rgb_img.min() + 1e-6)
-                                                #             axs[0].imshow(rgb_img)
-                                                #             axs[0].axis("off")
-                                                #             axs[0].set_title("RGB")
-                                                            
-                                                #             # Plot Iterations
-                                                #             for idx, i in enumerate(range(0,15,2)):
-                                                #                 axs[idx+1].imshow(self.uncer_history[src][i], cmap="jet", vmin=0, vmax=1.0)
-                                                #                 axs[idx+1].axis("off")
-                                                #                 axs[idx+1].set_title(f"Iter {i}")
-                                                            
-                                                #             plt.tight_layout()
-                                                #             plt.savefig(os.path.join(save_dir, f"frame_{src}_convergence_timeline.png"), bbox_inches="tight")
-                                                #             plt.close()
+                                    with torch.no_grad():
+                                        u_eval = self.tracker_net(feats_bhwc)
+                                        m_scale = 45.0
+                                        c_scale = 35.5
+                                        u_scaled = torch.clamp(m_scale * u_eval - c_scale, min=0.1)
+                                        w_uncers = torch.clamp(0.5 / (u_scaled ** 2 + 1e-6), min=0.01, max=1.0)
+                                        self.uncertainties_inv[unique_srcs] = w_uncers
 
 
     def get_depth_scale_and_shift(self,index, mono_depth:torch.Tensor, est_depth:torch.Tensor, weights:torch.Tensor):
@@ -756,35 +682,59 @@ class DepthVideo:
             self.valid_depth_mask_small[dirty_index] = masks 
 
     @torch.no_grad()
+    def init_keyframe_uncertainty(self, idx):
+        if not self.uncertainty_aware or self.uncer_network is None:
+            return
+
+        feat_hwc = self.dino_feats_resize[idx].float().permute(1, 2, 0)
+        with self.uncer_lock:
+            u_map_raw, _ = self.uncer_network(feat_hwc)
+            u_map = u_map_raw.clone()
+
+        train_frac = self.cfg['mapping']['uncertainty_params']['train_frac_fix']
+        u_map = torch.clamp(u_map, min=0.1) + 1e-3
+        data_rate = 1 + 1 * map_utils.compute_bias_factor(train_frac, 0.8)
+        u_map = (u_map - 0.1) * data_rate + 0.1
+        w_inv = torch.clamp(0.5 / (u_map ** 2), 0.0, 1.0)
+
+        self.mapping_uncertainties_inv[idx] = w_inv
+        if not self._tracker_net_trained:
+            self.uncertainties_inv[idx] = w_inv
+        self._uncertainty_initialized[idx] = True
+
+    @torch.no_grad()
     def update_all_uncertainty_mask(self):
         if not self.uncertainty_aware:
             # we only estimate uncertainty when we activate the mode
             raise Exception('This function should not be called if uncertainty aware is not activated')
 
         i = 0
-        while i*20 < self.counter.value:
-            batch = slice(i*20, min((i+1)*20, self.counter.value))
+        n_kf = self.counter.value
+        while i * 20 < n_kf:
+            batch = slice(i * 20, min((i + 1) * 20, n_kf))
             dino_feat_batch = self.dino_feats[batch].to(self.device)
-            
-            with Lock():
+
+            with self.uncer_lock:
                 u_map_raw, _ = self.uncer_network(dino_feat_batch)
                 u_map = u_map_raw.clone()
-    
+
             train_frac = self.cfg['mapping']['uncertainty_params']['train_frac_fix']
 
             h = self.images.shape[2]
             w = self.images.shape[3]
-            
+
             u_map = torch.clip(u_map, min=0.1) + 1e-3
             u_map = u_map.unsqueeze(1)
             u_map = F.interpolate(u_map, size=(h, w), mode="bilinear", align_corners=False).squeeze(1).detach()
             data_rate = 1 + 1 * map_utils.compute_bias_factor(train_frac, 0.8)
             u_map = u_map[:, self.slice_h, self.slice_w]
             u_map = (u_map - 0.1) * data_rate + 0.1
-            self.mapping_uncertainties_inv[batch,:,:] = torch.clamp(0.5/u_map**2, 0.0, 1.0)
-        
+            self.mapping_uncertainties_inv[batch, :, :] = torch.clamp(0.5 / u_map ** 2, 0.0, 1.0)
 
             i += 1
+
+        if n_kf > 0:
+            self._uncertainty_initialized[:n_kf] = True
 
     @torch.no_grad()
     def update_uncertainty_mask_given_index(self, idxs):
@@ -792,9 +742,9 @@ class DepthVideo:
             # we only estimate uncertainty when we activate the mode
             raise Exception('This function should not be called if uncertainty aware is not activated')
 
-        dino_feat_batch = self.dino_feats[idxs,:,:,:].to(self.device)
-        
-        with Lock():
+        dino_feat_batch = self.dino_feats[idxs, :, :, :].to(self.device)
+
+        with self.uncer_lock:
             u_map_raw, _ = self.uncer_network(dino_feat_batch)
             u_map = u_map_raw.clone()
 
@@ -810,11 +760,12 @@ class DepthVideo:
         u_map = u_map.unsqueeze(1)
         u_map = F.interpolate(u_map, size=(h, w), mode="bilinear", align_corners=False).squeeze(1).detach()
         data_rate = 1 + 1 * map_utils.compute_bias_factor(train_frac, 0.8)
-        
+
         u_map = u_map[:, self.slice_h, self.slice_w]
         u_map = (u_map - 0.1) * data_rate + 0.1
 
-        self.mapping_uncertainties_inv[idxs,:,:] = torch.clamp(0.5/u_map**2, 0.0, 1.0)
+        self.mapping_uncertainties_inv[idxs, :, :] = torch.clamp(0.5 / u_map ** 2, 0.0, 1.0)
+        self._uncertainty_initialized[idxs] = True
         
 
     def set_dirty(self,index_start, index_end):

@@ -23,22 +23,18 @@ cam:
 
 tracking:
   buffer: 650     # Must be > max keyframes + 16 (trajectory filler batch size)
+  max_mono_depth: 100.0
   uncertainty_params:
     use_mapper_only_for_filler: False
     use_interpolation_for_filler: True
+
 mapping:
+  use_octree: True
   online_plotting: False # Turn off to save disk I/O and rendering time
+  octree_params:
+    max_anchors: 200000
+    far_depth: 100.0
   Training:
     alpha: 0.8 # Increase this value to make rendering loss weighs more on rgb rather than depth
-
   uncertainty_params:
     uncer_depth_mult: 0.05
-# mapping:
-#   Training:
-#     gaussian_extent: 0.5 # Prune points that stretch too far into the background
-#     size_threshold: 15 # Prune points that occupy too much screen radius
-#     gaussian_th: 0.85 # Aggressive opacity threshold to instantly kill transparent floaters
-#     gaussian_update_every: 1000 # Prune frequently to clear out old points
-#   opt_params:
-#     opacity_reset_interval: 60000 # Critical: Disable opacity resets to prevent cloning waves
-#     densify_grad_threshold: 0.0015 # Critical: Stricter cloning limit to prevent explosive point spawning

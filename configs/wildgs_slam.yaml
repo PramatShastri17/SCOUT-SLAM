@@ -7,6 +7,7 @@ fast_mode: False
 device: "cuda:0"
 
 mapping:
+  use_octree: True
   async_tracker: False
   masked_render_eval: False
   online_plotting: False # render and save images online
@@ -18,6 +19,18 @@ mapping:
   pcd_downsample_init: 16 # first frame downsampling factor is smaller
   adaptive_pointsize: True
   point_size: 0.05
+  octree_params:
+    base_voxel_size: 0.02
+    num_levels: 9
+    max_anchors: 150000
+    far_depth: 80.0
+    insert_thresh: 0.25
+    free_space_mult: 0.5
+    pixel_stride: 2
+    rgb_lr: 0.005
+    octree_init_iters: 30
+    octree_mapping_iters: 15
+    octree_final_iters: 100
   Training:
     ssim_loss: True # use SSIM in mapping (online and refinement)
     alpha: 0.5 # weight (between 0 and 1) of the rgb loss compared to depth loss
@@ -77,11 +90,6 @@ mapping:
     reg_mult: 0.5
     ssim_mult: 0.5
     uncer_depth_mult: 0.2
-    distill_mult: 0.00
-    gamma: 2.0
-    residual_gate_alpha: 0.6
-    maturity_gating: 25
-
     lr: 0.0004
     weight_decay: 0.00001
 
@@ -89,6 +97,7 @@ mapping:
 tracking:
   pretrained: ./pretrained/droid.pth
   buffer: 350     # maximum number of keyframes that can be stored
+  max_mono_depth: 80.0
   beta: 0.75      # beta * Distance(R|t) + (1-beta) * Distance(I|t), refer to droid_kernels.cu:frame_distance_kernel
   warmup: 12       # use the first X keyframes for bootstrapping the tracker
   max_age: 50     # remove edges in the graph if they have been updated more than X times
@@ -126,6 +135,7 @@ tracking:
     normalize: False    # whether to normalize disps after each BA iter
   uncertainty_params:
     activate: True
+    sce_stride: 2
     use_occlusion_check: False    # NEW: Toggle the occlusion check on/off
     occlusion_thresh: 1.20       # NEW: 15% depth tolerance
     lora_lr: 4.0e-7   # Using 1.0e-4 so PyYAML parses as float, not string

@@ -42,7 +42,12 @@ class Backend:
     def backend_ba(self, t_start, t_end, steps, graph, nms, radius, thresh, max_factors, t_start_loop=None, loop=False, motion_only=False, enable_wq=True):
         """ main update """
         if self.cfg['tracking']["uncertainty_params"]['activate']:
-            self.video.update_all_uncertainty_mask()
+            if getattr(self.video, '_tracker_net_trained', False):
+                new_idx = self.video.counter.value - 1
+                if new_idx >= 0 and not self.video._uncertainty_initialized[new_idx]:
+                    self.video.init_keyframe_uncertainty(new_idx)
+            else:
+                self.video.update_all_uncertainty_mask()
         
         if t_start_loop is None or not loop:
             t_start_loop = t_start
@@ -111,6 +116,5 @@ class Backend:
                           left_factors, t_start_loop=t_start_loop, loop=True, 
                           motion_only=motion_only, enable_wq=enable_wq)
         del graph
-        torch.cuda.empty_cache()
         return t_end - t_start_loop, n_edges
 

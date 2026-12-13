@@ -1,4 +1,4 @@
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 import torch
 from torch import Tensor
 from torch.nn import Module
@@ -104,7 +104,7 @@ def get_loss_tracking_rgbd(
     return alpha * l1_rgb + (1 - alpha) * l1_depth.mean()
 
 
-def get_loss_mapping(config, image, depth, viewpoint, initialization=False):
+def get_loss_mapping(config, image, depth, viewpoint, opacity=None, initialization=False):
     if initialization:
         image_ab = image
     else:
@@ -156,7 +156,6 @@ def get_loss_mapping_uncertainty(
     ssim_frac: float,
     initialization: bool = False,
     freeze_uncertainty_loss: bool = False,
-    geom_label: Tensor = None,  # [H/8, W/8] geometric pseudo-label from tracker (experience replay)
 ) -> Tuple[Tensor, Tensor]:
     """Compute mapping loss with uncertainty estimation for SLAM system.
     
@@ -206,15 +205,7 @@ def get_loss_mapping_uncertainty(
     features = viewpoint.features.to(device=rendered_img.device)
     u_fast, _ = uncertainty_network(features)
 
-    # Compute scaled tracking weight (W) to use as the Adaptive Bayesian Prior penalty
-    tracker_weight = None
-    if geom_label is not None:
-        m_scale = 45.0
-        c_scale = 35.5
-        u_final_scaled = torch.clamp(m_scale * geom_label - c_scale, min=0.1)
-        tracker_weight = torch.clamp(0.5 / (u_final_scaled**2 + 1e-6), min=0.01, max=1.0)
-
-     # Compute mapping losses with uncertainty
+    # Compute mapping losses with uncertainty
     uncer_loss, uncer_resized, l1_rgb, l1_depth = map_utils.compute_mapping_loss_components(
         gt_img,
         rendered_img,
@@ -227,7 +218,6 @@ def get_loss_mapping_uncertainty(
         ssim_fraction=ssim_frac,
         uncertainty_config=config["uncertainty_params"],
         mask=rgb_pixel_mask,
-        tracker_weight=tracker_weight,
     )
 
     # Combine RGB losses
@@ -275,37 +265,121 @@ def get_loss_mapping_uncertainty(
             config["uncertainty_params"]["ssim_mult"] * uncer_loss.mean()
         )
 
-    # Experience Replay Distillation: align mapper with geometric pseudo-labels from tracker
-    if geom_label is not None:
-        geom_label_resized = F.interpolate(
-            geom_label.unsqueeze(0).unsqueeze(0),
-            size=u_fast.shape,
-            mode='bilinear',
-            align_corners=False,
-        ).squeeze(0).squeeze(0)
-        distill_mult = config["uncertainty_params"].get("distill_mult", 0.01)
-        
-        # Z-Score Distillation: Normalize both to mean=0, std=1 before L1.
-        # This forces the Mapper to learn the Tracker's geometric *contrast* pattern
-        # (which pixels are dynamic vs static) without fighting over absolute scale.
-        # Z-Score L1 magnitude is ~0.8 (expected |N(0,1) - N(0,1)|), so at
-        # distill_mult=0.01 this contributes ~0.008 — about 2-5% of total_loss.
-        u_fast_norm = (u_fast - u_fast.mean()) / u_fast.std().clamp(min=0.1)
-        geom_label_norm = (geom_label_resized - geom_label_resized.mean()) / geom_label_resized.std().clamp(min=0.1)
-        
-        tracker_weight_resized = F.interpolate(
-            tracker_weight.unsqueeze(0).unsqueeze(0),
-            size=u_fast.shape,
-            mode='bilinear',
-            align_corners=False,
-        ).squeeze(0).squeeze(0)
-        
-        distill_loss = (tracker_weight_resized.detach() * (u_fast_norm - geom_label_norm.detach()).abs()).mean()
-        # print("distill_loss", distill_loss.item(), "total_loss", total_loss.item())
-
-        total_loss = total_loss + distill_mult * distill_loss
-        
     return u_fast, total_loss
+
+
+def get_loss_octree_mapping(
+    config: Dict,
+    render_pkg: Dict,
+    viewpoint,
+    feat_16_obs_hwc: Optional[Tensor],
+    uncertainty_network: Optional[Module],
+    initialization: bool = False,
+    polish_rgb: bool = True,
+) -> Tuple[Optional[Tensor], Tensor]:
+    """Compute octree mapping loss using pure textbook NLL on 3D feature + asymmetric free-space residuals."""
+    raw_render = render_pkg["render"]
+    device = raw_render.device
+    rendered_img = (
+        raw_render
+        if initialization
+        else (torch.exp(viewpoint.exposure_a) * raw_render + viewpoint.exposure_b)
+    )
+    gt_img = viewpoint.original_image.to(device)
+    _, h, w = gt_img.shape
+
+    oct_cfg = config.get(
+        "octree_params", config.get("mapping", {}).get("octree_params", {})
+    )
+    uncer_cfg = config.get("uncertainty_params", {})
+    uncertainty_active = (uncertainty_network is not None) and bool(
+        uncer_cfg.get("activate", False)
+    )
+
+    u_map: Optional[Tensor] = None
+    u_proc: Optional[Tensor] = None
+    total_loss: Optional[Tensor] = None
+
+    if uncertainty_active:
+        u_map, _ = uncertainty_network(viewpoint.features.to(device))
+        u_proc = torch.clamp(u_map, min=0.1) + 1e-3
+
+        # Upsample observed 16D PCA features [H_f, W_f, 16] -> [16, H, W] and L2-normalize
+        feat_obs_chw = feat_16_obs_hwc.to(device).permute(2, 0, 1).unsqueeze(0)
+        feat_obs = F.interpolate(
+            feat_obs_chw, size=(h, w), mode="bilinear", align_corners=False
+        ).squeeze(0)
+        feat_obs = F.normalize(feat_obs, p=2, dim=0, eps=1e-6)
+        feat_pred = F.normalize(render_pkg["feat_16"].detach(), p=2, dim=0, eps=1e-6)
+
+        # 3D Feature Residual
+        r_feat = torch.clamp(1.0 - (feat_pred * feat_obs).sum(dim=0), 0.0, 2.0)
+
+        # Asymmetric 3D Free-Space Violation: ReLU(map_depth - ref_depth)
+        ref_depth = torch.as_tensor(viewpoint.depth, dtype=torch.float32, device=device)
+        if ref_depth.ndim == 3:
+            ref_depth = ref_depth.squeeze(0)
+        map_depth = render_pkg["depth"].squeeze(0).detach()
+        map_op = render_pkg["opacity"].squeeze(0).detach()
+        if ref_depth.shape != map_depth.shape:
+            ref_depth = map_utils.resample_tensor_to_shape(
+                ref_depth, map_depth.shape, "bilinear"
+            )
+
+        far_d = oct_cfg.get("far_depth", 80.0)
+        valid_d = (ref_depth > 0.05) & (ref_depth <= far_d) & (map_depth > 0.05)
+        rel_intrusion = torch.relu(
+            (map_depth - ref_depth) / torch.clamp(map_depth, min=1.0) - 0.05
+        )
+        r_free = torch.where(
+            valid_d,
+            map_op * torch.clamp(4.0 * rel_intrusion, 0.0, 2.0),
+            torch.zeros_like(map_depth),
+        )
+
+        free_space_mult = oct_cfg.get("free_space_mult", 0.5)
+        r_3d = (r_feat + free_space_mult * r_free).detach()
+        tot_op = render_pkg["total_opacity"].squeeze(0).detach()
+
+        r_3d_small = map_utils.resample_tensor_to_shape(r_3d, u_proc.shape)
+        tot_op_small = map_utils.resample_tensor_to_shape(tot_op, u_proc.shape)
+
+        # Pure textbook NLL, zeroed where total opacity < 0.8
+        uncer_loss = r_3d_small / (u_proc ** 2) + torch.log(u_proc)
+        uncer_loss = torch.where(
+            tot_op_small < 0.8, torch.zeros_like(uncer_loss), uncer_loss
+        )
+        total_loss = uncer_loss.mean()
+
+    if polish_rgb:
+        rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
+        rgb_pixel_mask = (gt_img.sum(dim=0) > rgb_boundary_threshold).view(1, h, w)
+        l1_rgb = torch.abs(rendered_img * rgb_pixel_mask - gt_img * rgb_pixel_mask)
+
+        if config["Training"]["ssim_loss"]:
+            lambda_dssim = config["opt_params"]["lambda_dssim"]
+            dssim_map = 1.0 - ssim(
+                rendered_img.unsqueeze(0), gt_img.unsqueeze(0), size_average=False
+            )
+            rgb_loss = (1.0 - lambda_dssim) * l1_rgb + lambda_dssim * dssim_map
+        else:
+            rgb_loss = l1_rgb
+
+        if uncertainty_active and u_proc is not None:
+            u_resized = map_utils.resample_tensor_to_shape(u_proc.detach(), (h, w))
+            raw_weights = 0.5 / (u_resized.unsqueeze(0) ** 2)
+            weights = torch.where(
+                raw_weights < 0.1, torch.zeros_like(raw_weights), raw_weights
+            )
+            rgb_loss = weights * rgb_loss
+
+        rgb_term = rgb_loss.mean()
+        total_loss = (total_loss + rgb_term) if total_loss is not None else rgb_term
+
+    if total_loss is None:
+        total_loss = rendered_img.sum() * 0.0
+
+    return u_map, total_loss
 
 def get_median_depth(depth, opacity=None, mask=None, return_std=False):
     depth = depth.detach().clone()
