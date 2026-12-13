@@ -1,5 +1,7 @@
 import os
 import os.path as osp
+import re
+import subprocess
 from setuptools import setup
 import torch
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
@@ -7,36 +9,83 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 ROOT = osp.dirname(osp.abspath(__file__))
 
 
+def _get_nvcc_version():
+    try:
+        out = subprocess.check_output(['nvcc', '--version'], text=True, stderr=subprocess.STDOUT)
+        m = re.search(r'release\s+(\d+)\.(\d+)', out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    if torch.version.cuda is not None:
+        try:
+            parts = torch.version.cuda.split('.')
+            return int(parts[0]), int(parts[1])
+        except Exception:
+            pass
+    return None
+
+
+def _max_arch_for_nvcc(nvcc_ver):
+    if nvcc_ver is None:
+        return 120
+    if nvcc_ver >= (12, 8):
+        return 120
+    if nvcc_ver >= (11, 8):
+        return 90
+    return 86
+
+
 def get_nvcc_flags():
     nvcc_flags = ['-O3']
-    # Respect TORCH_CUDA_ARCH_LIST natively through PyTorch's BuildExtension when set
-    if os.environ.get('TORCH_CUDA_ARCH_LIST'):
-        return nvcc_flags
+    nvcc_ver = _get_nvcc_version()
+    max_arch = _max_arch_for_nvcc(nvcc_ver)
 
     arches = []
-    if torch.cuda.is_available():
-        seen = set()
+    ptx_arches = set()
+
+    # Always emit explicit -gencode flags so PyTorch's _get_cuda_arch_flags()
+    # does not crash on newer arches (e.g., 10.0 / 12.0) in older PyTorch builds.
+    env_arches = os.environ.get('TORCH_CUDA_ARCH_LIST', '').strip()
+    if env_arches:
+        for token in re.split(r'[;,\s]+', env_arches):
+            token = token.strip()
+            if not token:
+                continue
+            has_ptx = token.endswith('+PTX')
+            clean = token.replace('+PTX', '').replace('.', '')
+            if clean.isdigit():
+                val = int(clean)
+                if val > max_arch:
+                    arches.append(max_arch)
+                    ptx_arches.add(max_arch)
+                else:
+                    arches.append(val)
+                    if has_ptx:
+                        ptx_arches.add(val)
+
+    if not arches and torch.cuda.is_available():
         for idx in range(max(1, torch.cuda.device_count())):
             major, minor = torch.cuda.get_device_capability(idx)
-            arch = f"{major}{minor}"
-            if arch not in seen:
-                seen.add(arch)
-                arches.append(arch)
+            val = major * 10 + minor
+            if val > max_arch:
+                arches.append(max_arch)
+                ptx_arches.add(max_arch)
+            else:
+                arches.append(val)
 
     if not arches:
-        arches = ['80', '86', '89', '90', '120']
-        if torch.version.cuda is not None:
-            try:
-                cuda_ver = tuple(int(x) for x in torch.version.cuda.split('.')[:2])
-                if cuda_ver < (12, 8):
-                    arches = [a for a in arches if int(a) < 120]
-                if cuda_ver < (11, 8):
-                    arches = [a for a in arches if int(a) < 89]
-            except ValueError:
-                pass
+        arches = [a for a in (80, 86, 89, 90, 120) if a <= max_arch]
 
-    for arch in arches:
-        nvcc_flags.append(f'-gencode=arch=compute_{arch},code=sm_{arch}')
+    seen = set()
+    for val in arches:
+        if val in seen:
+            continue
+        seen.add(val)
+        if val in ptx_arches:
+            nvcc_flags.append(f'-gencode=arch=compute_{val},code=compute_{val}')
+        else:
+            nvcc_flags.append(f'-gencode=arch=compute_{val},code=sm_{val}')
     return nvcc_flags
 
 
