@@ -135,10 +135,10 @@ tracking:
     normalize: False    # whether to normalize disps after each BA iter
   uncertainty_params:
     activate: True
-    sce_stride: 2
+    sce_stride: 1
     use_occlusion_check: True
     occlusion_thresh: 1.20
-    lora_lr: 5.0e-4   # Fast 1-step per-KF adaptation on top of fresh MUNet snapshot
+    lora_lr: 1.5e-4   # Per-BA adaptation step on top of fresh per-BA MUNet snapshot
     lora_wd: 0.25
     lora_rank: 8
     lora_alpha: 8.0

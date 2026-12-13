@@ -491,9 +491,9 @@ class DepthVideo:
 
             # ── Semantic Consistency Error (SCE) & Tracker Uncertainty Adaptation (TUA) ──
             if self.uncertainty_aware and not global_ba and not motion_only:
-                sce_stride = max(1, int(self.cfg['tracking']['uncertainty_params'].get('sce_stride', 2)))
+                sce_stride = max(1, int(self.cfg['tracking']['uncertainty_params'].get('sce_stride', 1)))
                 _is_new_kf = self._sce_new_frame_pending
-                _run_sce = _is_new_kf or (self._sce_ba_call_count % sce_stride == 0)
+                _run_sce = (sce_stride <= 1) or _is_new_kf or (self._sce_ba_call_count % sce_stride == 0)
                 self._sce_ba_call_count += 1
 
                 if _run_sce:
@@ -593,11 +593,10 @@ class DepthVideo:
                                 self.cached_jj_filtered = jj_filtered.clone()
 
                             if hasattr(self, 'tracker_net') and self.is_initialized:
-                                # Take an exact snapshot of MUNet every new keyframe (and whenever MUNet updates) — no EMA
+                                # Take an exact snapshot of MUNet on every BA call (zero-alloc GPU buffer copy)
                                 if (
                                     self.use_lora
                                     and self.cfg['tracking']['uncertainty_params'].get('freeze_base', True)
-                                    and (_is_new_kf or self._synced_munet_version != self.munet_version.value)
                                 ):
                                     with self.uncer_lock:
                                         self.tracker_net.sync_base_weights(self.uncer_network.net_fast)
@@ -727,7 +726,6 @@ class DepthVideo:
             if (
                 self.use_lora
                 and self.cfg['tracking']['uncertainty_params'].get('freeze_base', True)
-                and self._synced_munet_version != self.munet_version.value
             ):
                 with self.uncer_lock:
                     self.tracker_net.sync_base_weights(self.uncer_network.net_fast)
