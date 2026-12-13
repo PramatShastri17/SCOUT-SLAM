@@ -365,16 +365,41 @@ def get_loss_octree_mapping(
         else:
             rgb_loss = l1_rgb
 
+        weights = None
         if uncertainty_active and u_proc is not None:
+            train_frac = uncer_cfg.get("train_frac_fix", 0.3)
+            data_rate = 1.0 + map_utils.compute_bias_factor(train_frac, 0.8)
             u_resized = map_utils.resample_tensor_to_shape(u_proc.detach(), (h, w))
-            raw_weights = 0.5 / (u_resized.unsqueeze(0) ** 2)
+            u_resized = (u_resized - 0.1) * data_rate + 0.1
+            raw_weights = torch.clamp(0.5 / (u_resized.unsqueeze(0) ** 2), max=1.0)
             weights = torch.where(
                 raw_weights < 0.1, torch.zeros_like(raw_weights), raw_weights
             )
             rgb_loss = weights * rgb_loss
 
-        rgb_term = rgb_loss.mean()
-        total_loss = (total_loss + rgb_term) if total_loss is not None else rgb_term
+        # Jointly polish 3D surface geometry & opacity against valid static depth
+        rendered_depth = render_pkg["depth"]
+        ref_d = torch.as_tensor(viewpoint.depth, dtype=torch.float32, device=device)
+        if ref_d.ndim == 2:
+            ref_d = ref_d.unsqueeze(0)
+        if ref_d.shape != rendered_depth.shape:
+            ref_d = F.interpolate(
+                ref_d.unsqueeze(0), size=rendered_depth.shape[-2:], mode="nearest"
+            ).squeeze(0)
+        far_d = oct_cfg.get("far_depth", 80.0)
+        d_mask = (ref_d > 0.05) & (ref_d <= far_d)
+        l1_depth = torch.abs(rendered_depth * d_mask - ref_d * d_mask)
+        if weights is not None:
+            fg_mask = ref_d < (rendered_depth.detach() + 0.5)
+            l1_depth = torch.where(fg_mask, weights * l1_depth, l1_depth)
+
+        alpha = config["Training"].get("alpha", 0.8)
+        polish_term = (
+            alpha * rgb_loss.mean() + (1.0 - alpha) * l1_depth.mean()
+            if config.get("use_metric_depth", True)
+            else rgb_loss.mean()
+        )
+        total_loss = (total_loss + polish_term) if total_loss is not None else polish_term
 
     if total_loss is None:
         total_loss = rendered_img.sum() * 0.0

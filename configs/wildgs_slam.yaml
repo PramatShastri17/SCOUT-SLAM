@@ -26,10 +26,10 @@ mapping:
     far_depth: 80.0
     insert_thresh: 0.25
     free_space_mult: 0.5
-    pixel_stride: 2
+    pixel_stride: 1
     rgb_lr: 0.005
-    octree_init_iters: 30
-    octree_mapping_iters: 15
+    octree_init_iters: 40
+    octree_mapping_iters: 25
     octree_final_iters: 100
   Training:
     ssim_loss: True # use SSIM in mapping (online and refinement)
@@ -138,8 +138,8 @@ tracking:
     sce_stride: 2
     use_occlusion_check: False    # NEW: Toggle the occlusion check on/off
     occlusion_thresh: 1.20       # NEW: 15% depth tolerance
-    lora_lr: 4.0e-7   # Using 1.0e-4 so PyYAML parses as float, not string
-    lora_wd: 0.05     
+    lora_lr: 5.0e-4   # Fast 1-step per-KF adaptation on top of fresh MUNet snapshot
+    lora_wd: 0.10
     lora_rank: 8
     lora_alpha: 8.0
     freeze_base: True
@@ -165,10 +165,10 @@ cam:
   W_out: 640
 
 mono_prior:
-  # Metric depth model, only support: 
-  #     metric3d_vit_small, metric3d_vit_large and metric3d_vit_giant2
-  #     dpt2_{vits,vitb,vitl}_{hypersim,vkitti}_{20,80}  (see src/utils/mono_priors/metric_depth_estimators.py for detail)
-  #             e.g. dpt2_vitl_hypersim_20, dpt2_vitl_vkitti_80
+  # Metric depth model, supports:
+  #     Depth Anything 3: da3metric_large (recommended, includes sky mask), da3nested_giant_large
+  #     Metric3D v2:      metric3d_vit_small, metric3d_vit_large, metric3d_vit_giant2
+  #     Depth Anything 2: dpt2_{vits,vitb,vitl}_{hypersim,vkitti}_{20,80}
   depth: 'metric3d_vit_large'
 
   # Available options: {dinov2_reg_small_fine, dinov2_small_fine} from fit3d, and {dinov2_vits14, dinov2_vits14_reg}

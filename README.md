@@ -64,19 +64,26 @@ uv pip install -U xformers==0.0.34 --index-url https://download.pytorch.org/whl/
 ```bash
 pip install setuptools==78.1.1
 ```
-5. Install the remaining dependencies.
+5. Install the CUDA extensions (`lietorch`, `diff-gaussian-rasterization-w-pose`, `simple-knn`, `droid_backends`, and `mfc_backends`).
 ```bash
-uv pip install -e thirdparty/lietorch/ --no-build-isolation
-uv pip install -e thirdparty/diff-gaussian-rasterization-w-pose/ --no-build-isolation
-python -m pip install thirdparty/simple-knn/ --no-build-isolation
+bash install_extensions.sh
+```
+`install_extensions.sh` automatically detects your GPU compute capability and `nvcc` version and exports a compatible `TORCH_CUDA_ARCH_LIST` before installing all extensions (avoiding `ValueError: Unknown CUDA arch` errors on newer GPUs or mismatched `TORCH_CUDA_ARCH_LIST` environments without editing any submodules).
+
+If you prefer installing manually (or overriding the target architecture, e.g. `8.9+PTX` or `9.0+PTX` under CUDA 11.8):
+```bash
+TORCH_CUDA_ARCH_LIST="8.9+PTX" python -m pip install --no-build-isolation \
+  -e thirdparty/lietorch/ \
+  -e thirdparty/diff-gaussian-rasterization-w-pose/ \
+  thirdparty/simple-knn/ \
+  -e .
 ```
 6. Check installation.
 ```bash
-python -c "import torch; import lietorch; import simple_knn; import diff_gaussian_rasterization; print(torch.cuda.is_available())"
+python -c "import torch; import lietorch; import simple_knn; import diff_gaussian_rasterization; import droid_backends; import mfc_backends; print(torch.cuda.is_available())"
 ```
-7. Now install the droid backends and the other requirements
+7. Install the remaining Python requirements.
 ```bash
-python -m pip install -e . --no-build-isolation
 python -m pip install -r requirements.txt --no-build-isolation
 ```
 8. Install MMCV (used by metric depth estimator)

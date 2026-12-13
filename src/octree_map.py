@@ -70,13 +70,17 @@ class OctreeFeatureMap:
         self.max_anchors = int(oct_cfg.get("max_anchors", 150000))
         self.far_depth = float(oct_cfg.get("far_depth", 80.0))
         self.insert_thresh = float(oct_cfg.get("insert_thresh", 0.25))
-        self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 0.85))
-        self.free_log_odds = float(oct_cfg.get("free_log_odds", 0.40))
+        self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 1.20))
+        self.free_log_odds = float(oct_cfg.get("free_log_odds", 0.25))
         self.evict_log_odds = float(oct_cfg.get("evict_log_odds", -1.5))
         self.min_log_odds = float(oct_cfg.get("min_log_odds", -2.0))
-        self.max_log_odds = float(oct_cfg.get("max_log_odds", 3.5))
-        self.pixel_stride = max(1, int(oct_cfg.get("pixel_stride", 2)))
+        self.max_log_odds = float(oct_cfg.get("max_log_odds", 4.0))
+        self.pixel_stride = max(1, int(oct_cfg.get("pixel_stride", 1)))
         self.rgb_lr = float(oct_cfg.get("rgb_lr", 0.005))
+        self.xyz_lr = float(oct_cfg.get("xyz_lr", 0.0002))
+        self.scale_lr = float(oct_cfg.get("scale_lr", 0.002))
+        self.rot_lr = float(oct_cfg.get("rot_lr", 0.001))
+        self.opacity_lr = float(oct_cfg.get("opacity_lr", 0.04))
 
         self.active_sh_degree = 0
         self.max_sh_degree = 0
@@ -162,11 +166,53 @@ class OctreeFeatureMap:
             f_dc_data = self._features_dc.detach()
         m = self._xyz.shape[0]
         self._features_rest = torch.empty((m, 0, 3), dtype=torch.float32, device=self.device)
+        self._xyz = nn.Parameter(self._xyz.detach().contiguous().requires_grad_(True))
+        self._rotation = nn.Parameter(self._rotation.detach().contiguous().requires_grad_(True))
+        self._scaling = nn.Parameter(self._scaling.detach().contiguous().requires_grad_(True))
+        self.log_odds = nn.Parameter(self.log_odds.detach().contiguous().requires_grad_(True))
         self._features_dc = nn.Parameter(f_dc_data.detach().contiguous().requires_grad_(True))
         if m > 0:
-            self.optimizer = torch.optim.Adam([self._features_dc], lr=self.rgb_lr)
+            self.optimizer = torch.optim.Adam(
+                [
+                    {"params": [self._xyz], "lr": self.xyz_lr, "name": "xyz"},
+                    {"params": [self._features_dc], "lr": self.rgb_lr, "name": "f_dc"},
+                    {"params": [self.log_odds], "lr": self.opacity_lr, "name": "opacity"},
+                    {"params": [self._scaling], "lr": self.scale_lr, "name": "scaling"},
+                    {"params": [self._rotation], "lr": self.rot_lr, "name": "rotation"},
+                ]
+            )
         else:
             self.optimizer = None
+
+    @torch.no_grad()
+    def clamp_params(self) -> None:
+        if self._xyz.shape[0] == 0:
+            return
+        self.log_odds.data.clamp_(self.min_log_odds, self.max_log_odds)
+        delta_v = self.base_voxel_size * torch.pow(2.0, self.anchor_level.float()).unsqueeze(-1)
+        min_s = torch.log(torch.clamp(0.10 * delta_v, min=1e-5))
+        max_s = torch.log(torch.clamp(3.00 * delta_v, min=1e-4))
+        self._scaling.data.clamp_(min=min_s, max=max_s)
+
+    @torch.no_grad()
+    def sync_local_from_world(self) -> None:
+        """Write micro-polished world _xyz and _rotation back into keyframe-local coordinates."""
+        if self._xyz.shape[0] == 0 or len(self.kf_c2w) == 0:
+            return
+        max_id = max(int(self.anchor_kf_id.max().item()), max(self.kf_c2w.keys(), default=0)) + 1
+        c2w_table = torch.eye(4, dtype=torch.float32, device=self.device).unsqueeze(0).repeat(max_id, 1, 1)
+        for k, v in self.kf_c2w.items():
+            if 0 <= k < max_id:
+                c2w_table[k] = v
+        kf_ids = self.anchor_kf_id.long()
+        R_c2w = c2w_table[kf_ids, :3, :3]
+        t_c2w = c2w_table[kf_ids, :3, 3]
+        R_w2c = R_c2w.transpose(1, 2)
+        self.pos_local = torch.bmm(R_w2c, (self._xyz.detach() - t_c2w).unsqueeze(-1)).squeeze(-1)
+        q_w2c = _safe_rotmat_to_quat(R_w2c)
+        self.rot_local = F.normalize(
+            quaternion_multiply(q_w2c, self.get_rotation.detach()), p=2, dim=-1, eps=1e-6
+        )
 
     # ── Frozen 384 -> 16 Orthonormal PCA ──
 
@@ -209,10 +255,10 @@ class OctreeFeatureMap:
     def _filter_anchors(self, keep: torch.Tensor, f_dc_data: Optional[torch.Tensor] = None) -> torch.Tensor:
         fdc = (f_dc_data if f_dc_data is not None else self._features_dc.detach())[keep]
         self.keys = self.keys[keep]
-        self._xyz = self._xyz[keep]
-        self._rotation = self._rotation[keep]
-        self._scaling = self._scaling[keep]
-        self.log_odds = self.log_odds[keep]
+        self._xyz = self._xyz.detach()[keep]
+        self._rotation = self._rotation.detach()[keep]
+        self._scaling = self._scaling.detach()[keep]
+        self.log_odds = self.log_odds.detach()[keep]
         self.feat_16 = self.feat_16[keep]
         self.weight_sum = self.weight_sum[keep]
         self.anchor_kf_id = self.anchor_kf_id[keep]
@@ -354,10 +400,11 @@ class OctreeFeatureMap:
                 )
                 sky_w_flat[:, hit_bins] = torch.clamp(new_w, max=50.0)
 
-        # 2) Free-space carving on existing anchors
+        # 2) Edge-safe, monocular-jitter-tolerant free-space carving on transient anchors
         if self._xyz.shape[0] > 0:
+            self.sync_local_from_world()
             w2c = torch.linalg.inv(c2w)
-            p_cam = self._xyz @ w2c[:3, :3].transpose(0, 1) + w2c[:3, 3]
+            p_cam = self._xyz.detach() @ w2c[:3, :3].transpose(0, 1) + w2c[:3, 3]
             front_idx = torch.where(p_cam[:, 2] > 0.1)[0]
             if front_idx.numel() > 0:
                 pf = p_cam[front_idx]
@@ -369,18 +416,33 @@ class OctreeFeatureMap:
                     vis_idx = front_idx[in_img]
                     uv_v, uv_u = v_px[in_img], u_px[in_img]
                     z_vis = zf[in_img]
-                    d_obs = depth[uv_v, uv_u]
+                    # 5x5 min-pool protects foreground object/table edges from adjacent background depth
+                    valid_depth_for_min = torch.where(depth > 0.1, depth, torch.full_like(depth, 1e6))
+                    d_obs_min = -F.max_pool2d(
+                        -valid_depth_for_min.unsqueeze(0).unsqueeze(0), kernel_size=5, stride=1, padding=2
+                    ).squeeze(0).squeeze(0)
+                    d_min_v = d_obs_min[uv_v, uv_u]
+                    d_raw_v = depth[uv_v, uv_u]
                     w_obs = w_map[uv_v, uv_u]
-                    voxel_sz_v = self.base_voxel_size * torch.pow(2.0, self.anchor_level[vis_idx].float())
-                    carve = (w_obs > 0.6) & (
-                        ((d_obs > 0.1) & (z_vis < d_obs - 3.0 * voxel_sz_v)) | (d_obs > self.far_depth)
+                    # Margin >= max(0.25m, 15% of depth) prevents monocular Metric3D scale jitter from carving static walls
+                    margin = torch.clamp(0.15 * d_min_v, min=0.25)
+                    carve = (
+                        (self.n_obs[vis_idx] <= 4)
+                        & (w_obs > 0.75)
+                        & (
+                            ((d_min_v < 1e5) & (z_vis < d_min_v - margin))
+                            | (d_raw_v > self.far_depth)
+                        )
                     )
                     if carve.any():
                         c_idx = vis_idx[carve]
-                        self.log_odds[c_idx] = torch.clamp(
-                            self.log_odds[c_idx] - (w_obs[carve] * self.free_log_odds).unsqueeze(-1),
+                        new_lo = torch.clamp(
+                            self.log_odds.detach()[c_idx] - (w_obs[carve] * self.free_log_odds).unsqueeze(-1),
                             min=self.min_log_odds,
                         )
+                        lo_work = self.log_odds.detach().clone()
+                        lo_work[c_idx] = new_lo
+                        self.log_odds = lo_work
                         evict = self.log_odds.squeeze(-1) < self.evict_log_odds
                         if evict.any():
                             f_dc_work = self._filter_anchors(~evict, f_dc_work)
@@ -439,7 +501,7 @@ class OctreeFeatureMap:
         focal = max(math.sqrt(float(viewpoint.fx) * float(viewpoint.fy)), 1e-6)
         delta_p = p_local[:, 2] / focal
         level_s = torch.clamp(
-            torch.floor(torch.log2(torch.clamp(2.0 * delta_p / self.base_voxel_size, min=1e-6))).to(torch.int64),
+            torch.floor(torch.log2(torch.clamp(2.5 * delta_p / self.base_voxel_size, min=1e-6))).to(torch.int64),
             0,
             self.num_levels - 1,
         )
@@ -496,9 +558,11 @@ class OctreeFeatureMap:
             w_m = w_mean[matched].unsqueeze(-1)
             W_old = self.weight_sum[dst]
             W_new = W_old + w_m
-            self.log_odds[dst] = torch.clamp(
-                self.log_odds[dst] + w_m * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds
+            lo_work = self.log_odds.detach().clone()
+            lo_work[dst] = torch.clamp(
+                lo_work[dst] + w_m * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds
             )
+            self.log_odds = lo_work
             self.feat_16[dst] = F.normalize(
                 W_old * self.feat_16[dst] + w_m * feat_u[matched], p=2, dim=-1, eps=1e-6
             )
@@ -515,17 +579,18 @@ class OctreeFeatureMap:
             lvl_new = level_u[unm]
             delta_v = self.base_voxel_size * torch.pow(2.0, lvl_new.float()).unsqueeze(-1)
             scales_new = torch.log(
-                torch.clamp(torch.cat([0.75 * delta_v, 0.75 * delta_v, 0.15 * delta_v], dim=-1), min=1e-6)
+                torch.clamp(torch.cat([1.20 * delta_v, 1.20 * delta_v, 0.25 * delta_v], dim=-1), min=1e-6)
             )
             w_new = w_mean[unm].unsqueeze(-1)
-            lo_new = torch.clamp(w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
+            # High initial opacity (~0.88-0.90) on static surfaces prevents gray background bleed & pinholes
+            lo_new = torch.clamp(1.0 + w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
             fdc_new = RGB2SH(rgb_u[unm]).unsqueeze(1)
 
             self.keys = torch.cat([self.keys, uniq_keys[unm]], dim=0)
-            self._xyz = torch.cat([self._xyz, x_world_u[unm]], dim=0)
-            self._rotation = torch.cat([self._rotation, rot_world_u[unm]], dim=0)
-            self._scaling = torch.cat([self._scaling, scales_new], dim=0)
-            self.log_odds = torch.cat([self.log_odds, lo_new], dim=0)
+            self._xyz = torch.cat([self._xyz.detach(), x_world_u[unm]], dim=0)
+            self._rotation = torch.cat([self._rotation.detach(), rot_world_u[unm]], dim=0)
+            self._scaling = torch.cat([self._scaling.detach(), scales_new], dim=0)
+            self.log_odds = torch.cat([self.log_odds.detach(), lo_new], dim=0)
             f_dc_work = torch.cat([f_dc_work, fdc_new], dim=0)
             self.feat_16 = torch.cat([self.feat_16, feat_u[unm]], dim=0)
             self.weight_sum = torch.cat([self.weight_sum, w_new], dim=0)

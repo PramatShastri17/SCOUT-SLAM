@@ -220,7 +220,6 @@ class Mapper(object):
             if self.use_octree:
                 if self.uncertainty_aware and viewpoint.features is not None:
                     feat_16 = self.gaussians.project_features(viewpoint.features)
-                    viewpoint.feat_16 = feat_16
                 else:
                     feat_16 = torch.zeros(
                         (
@@ -497,7 +496,7 @@ class Mapper(object):
         else:
             metric_depth = None
 
-        # Load features if uncertainty-aware
+        # Load features if uncertainty-aware (keep on CPU inside Camera to save VRAM and avoid IPC pinning)
         if self.uncertainty_aware:
             features = None
             dino_shared = getattr(self.video, "dino_feats", None)
@@ -508,11 +507,11 @@ class Mapper(object):
             ):
                 cached_feat = dino_shared[video_idx]
                 if bool(cached_feat.any()):
-                    features = cached_feat.clone().to(self.device)
+                    features = cached_feat.clone().cpu()
             if features is None:
                 features = load_img_feature(
                     frame_idx, self.save_dir, suffix=load_feature_suffix
-                ).to(self.device)
+                ).cpu()
         else:
             features = None
 
@@ -620,6 +619,7 @@ class Mapper(object):
                 self.depth_dict[keyframe_idx] = depth_updated
 
         if self.use_octree and any_pose_changed and self.deform_gaussians and len(c2w_dict) > 0:
+            self.gaussians.sync_local_from_world()
             self.gaussians.deform_from_poses(c2w_dict)
             if len(self.current_window) > 0:
                 self._update_occ_aware_visibility(self.current_window)
@@ -909,29 +909,53 @@ class Mapper(object):
         return window, removed_frame
     
     def _send_to_gui(self, video_idx):
-        """Send data to the GUI for visualization.
-        """
+        """Send data to the GUI for visualization without leaking GPU Camera tensors over IPC."""
+        from types import SimpleNamespace
+        import queue
+
         viewpoint = self.cameras[video_idx]
-        
+
         render_pkg = self._render(viewpoint, render_features=False)
         rendered_img = render_pkg["render"].detach()
-        gt_image = viewpoint.original_image.cuda()
+        gt_image = viewpoint.original_image.to(self.device)
         ssim_map = torch.abs(rendered_img - gt_image).mean(dim=0).cpu().numpy()
         rendered_img = rendered_img.cpu().numpy()
 
         u_map, u_track = self.get_viewpoint_uncertainty_no_grad(viewpoint)
         u_map = u_map.cpu().squeeze(0).numpy()
         u_track = u_track.cpu().squeeze(0).numpy()
-        
+
         current_window_dict = {}
         current_window_dict[self.current_window[0]] = self.current_window[1:]
-        # Send ALL valid keyframes to the GUI so that Global BA pose updates are reflected for historical frustums
-        keyframes = [self.cameras[kf_idx] for kf_idx in self.cameras.keys() if self.is_kf.get(kf_idx, False)]
+
+        def _cam_proxy(cam):
+            return SimpleNamespace(
+                uid=cam.uid,
+                R=cam.R.detach().cpu(),
+                T=cam.T.detach().cpu(),
+                R_gt=cam.R_gt.detach().cpu(),
+                T_gt=cam.T_gt.detach().cpu(),
+            )
+
+        keyframes = [
+            _cam_proxy(self.cameras[kf_idx])
+            for kf_idx in self.cameras.keys()
+            if self.is_kf.get(kf_idx, False)
+        ]
+
+        # Drain unread stale packets so CUDA IPC memory blocks are released promptly
+        while True:
+            try:
+                old_pkt = self.q_main2vis.get_nowait()
+                del old_pkt
+            except queue.Empty:
+                break
+
         self.q_main2vis.put(
             gui_utils.GaussianPacket(
-                current_frame=viewpoint,
+                current_frame=_cam_proxy(viewpoint),
                 gaussians=self.gaussians,
-                gtcolor=viewpoint.original_image.squeeze(),
+                gtcolor=viewpoint.original_image.detach().cpu().squeeze(),
                 gtdepth=viewpoint.depth,
                 rendered_img=rendered_img,
                 ssim_map=ssim_map,
@@ -1001,7 +1025,6 @@ class Mapper(object):
                 w_static = self._compute_static_weight(video_idx, vp)
                 if self.uncertainty_aware and vp.features is not None:
                     feat_16 = self.gaussians.project_features(vp.features)
-                    vp.feat_16 = feat_16
                 else:
                     feat_16 = torch.zeros(
                         (
@@ -1339,10 +1362,7 @@ class Mapper(object):
 
             render_pkg = self._render(viewpoint, render_features=self.uncertainty_aware)
             if self.uncertainty_aware and viewpoint.features is not None:
-                feat_16 = getattr(viewpoint, "feat_16", None)
-                if feat_16 is None:
-                    feat_16 = self.gaussians.project_features(viewpoint.features)
-                    viewpoint.feat_16 = feat_16
+                feat_16 = self.gaussians.project_features(viewpoint.features)
             else:
                 feat_16 = None
 
@@ -1390,6 +1410,7 @@ class Mapper(object):
                 with torch.no_grad():
                     if self.gaussians.optimizer is not None:
                         self.gaussians.optimizer.step()
+                        self.gaussians.clamp_params()
                         self.gaussians.optimizer.zero_grad(set_to_none=True)
                     if self.keyframe_optimizers is not None and not initialization:
                         self.keyframe_optimizers.step()
@@ -1397,6 +1418,8 @@ class Mapper(object):
                     self._step_uncer_optimizer()
 
             self.frame_count_log[kf_idx] = self.frame_count_log.get(kf_idx, 0) + 1
+
+        self.gaussians.sync_local_from_world()
 
         if (
             current_window is not None
@@ -1607,6 +1630,7 @@ class Mapper(object):
         self._update_keyframes_from_frontend()
 
         if self.use_octree:
+            self.gaussians._refresh_optimizer()
             all_valid_kfs = [
                 kf_idx for kf_idx in self.cameras.keys() if self.is_kf.get(kf_idx, False)
             ]

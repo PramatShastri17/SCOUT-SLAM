@@ -268,11 +268,13 @@ class FactorGraph:
     def update_lowmem(self, t0=None, t1=None, itrs=2, use_inactive=False, EP=1e-7, steps=8, enable_wq=True):
         """ run update operator on factor graph - reduced memory implementation """
 
-        # alternate corr implementation
-        t = self.video.counter.value
+        # alternate corr implementation (slice to active keyframes t to save ~3x VRAM in Final BA)
+        t = max(1, int(self.video.counter.value))
+        if self.ii is not None and self.ii.numel() > 0:
+            t = max(t, int(max(self.ii.max().item(), self.jj.max().item())) + 1)
 
-        num, rig, ch, ht, wd = self.video.fmaps.shape
-        corr_op = AltCorrBlock(self.video.fmaps.view(1, num*rig, ch, ht, wd))
+        _, rig, ch, ht, wd = self.video.fmaps.shape
+        corr_op = AltCorrBlock(self.video.fmaps[:t].view(1, t*rig, ch, ht, wd))
 
         for step in range(steps):
             with torch.amp.autocast('cuda', enabled=False):

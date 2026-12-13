@@ -44,27 +44,9 @@ def get_nvcc_flags():
     arches = []
     ptx_arches = set()
 
-    # Always emit explicit -gencode flags so PyTorch's _get_cuda_arch_flags()
-    # does not crash on newer arches (e.g., 10.0 / 12.0) in older PyTorch builds.
-    env_arches = os.environ.get('TORCH_CUDA_ARCH_LIST', '').strip()
-    if env_arches:
-        for token in re.split(r'[;,\s]+', env_arches):
-            token = token.strip()
-            if not token:
-                continue
-            has_ptx = token.endswith('+PTX')
-            clean = token.replace('+PTX', '').replace('.', '')
-            if clean.isdigit():
-                val = int(clean)
-                if val > max_arch:
-                    arches.append(max_arch)
-                    ptx_arches.add(max_arch)
-                else:
-                    arches.append(val)
-                    if has_ptx:
-                        ptx_arches.add(val)
-
-    if not arches and torch.cuda.is_available():
+    # Prefer the active GPU's compute capability so stale TORCH_CUDA_ARCH_LIST values
+    # cannot crash PyTorch's _get_cuda_arch_flags() or emit incompatible PTX.
+    if torch.cuda.is_available():
         for idx in range(max(1, torch.cuda.device_count())):
             major, minor = torch.cuda.get_device_capability(idx)
             val = major * 10 + minor
@@ -73,6 +55,25 @@ def get_nvcc_flags():
                 ptx_arches.add(max_arch)
             else:
                 arches.append(val)
+
+    if not arches:
+        env_arches = os.environ.get('TORCH_CUDA_ARCH_LIST', '').strip()
+        if env_arches:
+            for token in re.split(r'[;,\s]+', env_arches):
+                token = token.strip()
+                if not token:
+                    continue
+                has_ptx = token.endswith('+PTX')
+                clean = token.replace('+PTX', '').replace('.', '')
+                if clean.isdigit():
+                    val = int(clean)
+                    if val > max_arch:
+                        arches.append(max_arch)
+                        ptx_arches.add(max_arch)
+                    else:
+                        arches.append(val)
+                        if has_ptx:
+                            ptx_arches.add(val)
 
     if not arches:
         arches = [a for a in (80, 86, 89, 90, 120) if a <= max_arch]

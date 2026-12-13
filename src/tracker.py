@@ -94,6 +94,15 @@ class Tracker:
             prev_kf_idx = curr_kf_idx
             self.printer.update_pbar()
 
+        # Free heavy mono-prior models and frontend correlation volumes before Final Global BA runs
+        self.motion_filter.metric_depth_estimator = None
+        self.motion_filter.feat_extractor = None
+        if hasattr(self.frontend, 'graph') and self.frontend.graph is not None:
+            self.frontend.graph.clear_edges()
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+
         self.pipe.send({"is_keyframe":True, "video_idx":None,
                         "timestamp":None, "just_initialized": False, 
                         "end":True})

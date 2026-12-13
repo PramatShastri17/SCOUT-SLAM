@@ -115,8 +115,8 @@ class GaussianPacket:
 
             self._rotation = gaussians._rotation.detach().clone()
             self.rotation_activation = torch.nn.functional.normalize
-            self.unique_kfIDs = gaussians.unique_kfIDs.clone()
-            self.n_obs = gaussians.n_obs.clone()
+            self.unique_kfIDs = gaussians.unique_kfIDs.detach().cpu().clone()
+            self.n_obs = gaussians.n_obs.detach().cpu().clone()
 
         self.keyframe = keyframe
         self.current_frame = current_frame

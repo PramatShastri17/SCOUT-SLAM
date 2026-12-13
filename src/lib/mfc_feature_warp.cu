@@ -82,9 +82,10 @@ __global__ void sce_feature_warp_kernel(
     bool p11_valid = (x1 >= 0 && x1 < W && y1 >= 0 && y1 < H);
 
     float dot_product = 0.0f;
+    float norm_ii = 0.0f;
+    float norm_jj = 0.0f;
 
-    // Loop over the 384 channels (Compute dot product instantly on the fly)
-    // This entirely avoids creating the massive [E, 384, H, W] warped intermediate tensor in VRAM!
+    // Loop over the 384 channels (compute normalized cosine similarity on the fly)
     for (int c = 0; c < C; ++c) {
         float val_jj = 0.0f;
         if (p00_valid) val_jj += wx0y0 * static_cast<float>(feats_jj[e][c][y0][x0]);
@@ -94,9 +95,13 @@ __global__ void sce_feature_warp_kernel(
 
         float val_ii = static_cast<float>(feats_ii[e][c][h][w]);
 
-        // Accumulate dot product (features must be L2-normalized before passing to CUDA)
         dot_product += val_ii * val_jj;
+        norm_ii += val_ii * val_ii;
+        norm_jj += val_jj * val_jj;
     }
+
+    float denom = sqrtf(norm_ii * norm_jj);
+    dot_product = (denom > 1e-6f) ? (dot_product / denom) : 0.0f;
 
     // Post-processing constraints matching Python exactly
     if (dot_product < 0.0f) dot_product = 0.0f;
@@ -244,6 +249,8 @@ __global__ void sce_indexed_warp_kernel(
     bool p11_valid = (x1 >= 0 && x1 < W && y1 >= 0 && y1 < H);
 
     float dot_product = 0.0f;
+    float norm_ii = 0.0f;
+    float norm_jj = 0.0f;
     for (int c = 0; c < C; ++c) {
         float val_jj = 0.0f;
         if (p00_valid) val_jj += wx0y0 * static_cast<float>(feats[tgt_idx][c][y0][x0]);
@@ -253,7 +260,12 @@ __global__ void sce_indexed_warp_kernel(
 
         float val_ii = static_cast<float>(feats[src_idx][c][h][w]);
         dot_product += val_ii * val_jj;
+        norm_ii += val_ii * val_ii;
+        norm_jj += val_jj * val_jj;
     }
+
+    float denom = sqrtf(norm_ii * norm_jj);
+    dot_product = (denom > 1e-6f) ? (dot_product / denom) : 0.0f;
 
     if (dot_product < 0.0f) dot_product = 0.0f;
     if (dot_product > 1.0f) dot_product = 1.0f;

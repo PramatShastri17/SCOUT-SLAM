@@ -162,6 +162,13 @@ class SLAM:
     def backend(self):
         self.printer.print("Final Global BA Triggered!", FontColor.TRACKER)
 
+        if self.mapper is not None and hasattr(self.mapper, "gaussians"):
+            self.mapper.gaussians.optimizer = None
+            self.mapper.keyframe_optimizers = None
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+
         metric_depth_reg_activated = self.video.metric_depth_reg
         if metric_depth_reg_activated:
             self.video.metric_depth_reg = False
@@ -171,6 +178,7 @@ class SLAM:
         self.ba.dense_ba(7)
         torch.cuda.empty_cache()
         self.ba.dense_ba(12)
+        torch.cuda.empty_cache()
         self.printer.print("Final Global BA Done!", FontColor.TRACKER)
 
         if metric_depth_reg_activated:

@@ -181,7 +181,8 @@ class DepthVideo:
                 mode='bilinear',
                 align_corners=False,
             )
-            feat_resized = feat_resized / feat_resized.norm(p=2, dim=1, keepdim=True).clamp_min(1e-6)
+            # Keep raw FiT3D LayerNorm feature scale (~sqrt(384)) so MUNet & LoRATrackerNet
+            # receive identical input norms; cosine normalization happens inside sce_indexed_warp.
             if feat_gpu.dim() == 3:
                 feat_resized = feat_resized.squeeze(0)
             self.dino_feats_resize[index] = feat_resized.to(dtype=torch.float16)
@@ -491,7 +492,8 @@ class DepthVideo:
             # ── Semantic Consistency Error (SCE) & Tracker Uncertainty Adaptation (TUA) ──
             if self.uncertainty_aware and not global_ba and not motion_only:
                 sce_stride = max(1, int(self.cfg['tracking']['uncertainty_params'].get('sce_stride', 2)))
-                _run_sce = self._sce_new_frame_pending or (self._sce_ba_call_count % sce_stride == 0)
+                _is_new_kf = self._sce_new_frame_pending
+                _run_sce = _is_new_kf or (self._sce_ba_call_count % sce_stride == 0)
                 self._sce_ba_call_count += 1
 
                 if _run_sce:
@@ -554,8 +556,14 @@ class DepthVideo:
                                 sce_f_list = []
                                 for start_idx in range(0, len(ii_filtered), chunk_size):
                                     end_idx = min(start_idx + chunk_size, len(ii_filtered))
-                                    feats_ii_chunk = self.dino_feats_resize[ii_filtered[start_idx:end_idx]].float()
-                                    feats_jj_chunk = self.dino_feats_resize[jj_filtered[start_idx:end_idx]].float()
+                                    feats_ii_chunk = F.normalize(
+                                        self.dino_feats_resize[ii_filtered[start_idx:end_idx]].float(),
+                                        p=2, dim=1, eps=1e-6
+                                    )
+                                    feats_jj_chunk = F.normalize(
+                                        self.dino_feats_resize[jj_filtered[start_idx:end_idx]].float(),
+                                        p=2, dim=1, eps=1e-6
+                                    )
                                     sce_f_chunk = mfc_backends.sce_feature_warp(
                                         feats_ii_chunk,
                                         feats_jj_chunk,
@@ -571,10 +579,11 @@ class DepthVideo:
                                 self.cached_jj_filtered = jj_filtered.clone()
 
                             if hasattr(self, 'tracker_net') and self.is_initialized:
+                                # Take an exact snapshot of MUNet every new keyframe (and whenever MUNet updates) — no EMA
                                 if (
                                     self.use_lora
                                     and self.cfg['tracking']['uncertainty_params'].get('freeze_base', True)
-                                    and self._synced_munet_version != self.munet_version.value
+                                    and (_is_new_kf or self._synced_munet_version != self.munet_version.value)
                                 ):
                                     with self.uncer_lock:
                                         self.tracker_net.sync_base_weights(self.uncer_network.net_fast)
@@ -593,8 +602,9 @@ class DepthVideo:
                                     with torch.enable_grad():
                                         self.tracker_net.train()
                                         u = self.tracker_net(feats_bhwc)
+                                        # Scale 2D pairwise SCE to match 3D mapper NLL target magnitude
                                         total_loss = (
-                                            (S_sum / (u ** 2 + 1e-6) + V_cnt * torch.log(u + 1e-6)).sum(dim=(1, 2))
+                                            ((2.0 * S_sum) / (u ** 2 + 1e-6) + V_cnt * torch.log(u + 1e-6)).sum(dim=(1, 2))
                                             / V_cnt.sum(dim=(1, 2)).clamp_min(1.0)
                                         ).sum()
                                         self.tracker_optimizer.zero_grad(set_to_none=True)
@@ -606,10 +616,10 @@ class DepthVideo:
 
                                     with torch.no_grad():
                                         u_eval = self.tracker_net(feats_bhwc)
-                                        m_scale = 45.0
-                                        c_scale = 35.5
-                                        u_scaled = torch.clamp(m_scale * u_eval - c_scale, min=0.1)
-                                        w_uncers = torch.clamp(0.5 / (u_scaled ** 2 + 1e-6), min=0.01, max=1.0)
+                                        train_frac = self.cfg['mapping']['uncertainty_params']['train_frac_fix']
+                                        data_rate = 1.0 + map_utils.compute_bias_factor(train_frac, 0.8)
+                                        u_adj = (torch.clamp(u_eval, min=0.1) - 0.1) * data_rate + 0.1
+                                        w_uncers = torch.clamp(0.5 / (u_adj ** 2 + 1e-6), min=0.01, max=1.0)
                                         self.uncertainties_inv[unique_srcs] = w_uncers
 
 
@@ -698,7 +708,19 @@ class DepthVideo:
         w_inv = torch.clamp(0.5 / (u_map ** 2), 0.0, 1.0)
 
         self.mapping_uncertainties_inv[idx] = w_inv
-        if not self._tracker_net_trained:
+        if self._tracker_net_trained and hasattr(self, 'tracker_net'):
+            if (
+                self.use_lora
+                and self.cfg['tracking']['uncertainty_params'].get('freeze_base', True)
+                and self._synced_munet_version != self.munet_version.value
+            ):
+                with self.uncer_lock:
+                    self.tracker_net.sync_base_weights(self.uncer_network.net_fast)
+                    self._synced_munet_version = self.munet_version.value
+            u_t = self.tracker_net(feat_hwc)
+            u_t_adj = (torch.clamp(u_t, min=0.1) - 0.1) * data_rate + 0.1
+            self.uncertainties_inv[idx] = torch.clamp(0.5 / (u_t_adj ** 2 + 1e-6), 0.01, 1.0)
+        else:
             self.uncertainties_inv[idx] = w_inv
         self._uncertainty_initialized[idx] = True
 
