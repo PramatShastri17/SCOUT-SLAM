@@ -84,8 +84,8 @@ class OctreeFeatureMap:
 
         self.active_sh_degree = 0
         self.max_sh_degree = 0
-        self.sky_H = 90
-        self.sky_W = 180
+        self.sky_H = 180
+        self.sky_W = 360
 
         self.pca_proj: Optional[torch.Tensor] = None
         self.optimizer: Optional[torch.optim.Optimizer] = None
@@ -452,11 +452,16 @@ class OctreeFeatureMap:
                     d_min_v = d_obs_min[uv_v, uv_u]
                     d_raw_v = depth[uv_v, uv_u]
                     w_obs = w_map[uv_v, uv_u]
-                    # Margin >= max(0.35m, 20% of depth) protects static walls under mono jitter while carving actor ghosts
+                    # Margin >= max(0.35m, 20% of depth) and z_vis < 15m carves near/mid actor ghosts
+                    # without letting outdoor far-field monocular depth jitter erase distant buildings
                     margin = torch.clamp(0.20 * d_min_v, min=0.35)
-                    carve = (w_obs > 0.75) & (
-                        ((d_min_v < 1e5) & (z_vis < d_min_v - margin))
-                        | (d_raw_v > self.far_depth)
+                    carve = (
+                        (z_vis < 15.0)
+                        & (w_obs > 0.75)
+                        & (
+                            ((d_min_v < 1e5) & (z_vis < d_min_v - margin))
+                            | (d_raw_v > self.far_depth)
+                        )
                     )
                     if carve.any():
                         c_idx = vis_idx[carve]
@@ -642,13 +647,14 @@ class OctreeFeatureMap:
             order = torch.argsort(self.keys)
             f_dc_work = self._filter_anchors(order, f_dc_work)
 
-        # Enforce max_anchors cap while preserving uniform spatial wall coverage and sorted self.keys invariant
+        # Enforce max_anchors cap without deleting far outdoor buildings:
+        # protect coarse structural levels (+1.5 * level) and evict oldest fine-level ground tiles first.
         if self.keys.shape[0] > self.max_anchors:
-            dist = torch.norm(self._xyz - t_c2w.unsqueeze(0), dim=-1)
-            priority = torch.clamp(self.log_odds.squeeze(-1), max=2.0) - 0.02 * dist - torch.where(
-                dist > 60.0,
-                torch.tensor(1000.0, dtype=torch.float32, device=self.device),
-                torch.tensor(0.0, dtype=torch.float32, device=self.device),
+            kf_age = (float(kf_id) - self.anchor_kf_id.float()).clamp_min(0.0)
+            priority = (
+                torch.clamp(self.log_odds.squeeze(-1), max=2.0)
+                + 1.5 * self.anchor_level.float()
+                - 0.005 * kf_age
             )
             _, keep_idx = torch.topk(priority, k=self.max_anchors, largest=True, sorted=False)
             keep_mask = torch.zeros(self.keys.shape[0], dtype=torch.bool, device=self.device)

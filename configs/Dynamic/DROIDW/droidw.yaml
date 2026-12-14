@@ -28,13 +28,12 @@ tracking:
     use_mapper_only_for_filler: False
     use_interpolation_for_filler: True
 
-mono_prior:
-  depth: 'dpt2_vitb_vkitti_80'
 
 mapping:
   use_octree: True
   online_plotting: False # Turn off to save disk I/O and rendering time
   octree_params:
+    base_voxel_size: 0.05
     max_anchors: 600000
     far_depth: 100.0
   Training:

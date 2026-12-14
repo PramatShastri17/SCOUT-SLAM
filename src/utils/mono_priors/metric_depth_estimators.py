@@ -61,6 +61,7 @@ def _is_da3_model(depth_model: str) -> bool:
 
 
 def _create_da3_model(depth_model: str) -> torch.nn.Module:
+    os.environ.setdefault("DA3_LOG_LEVEL", "ERROR")
     try:
         from depth_anything_3.api import DepthAnything3
     except ImportError as exc:
@@ -68,6 +69,16 @@ def _create_da3_model(depth_model: str) -> torch.nn.Module:
             "Depth Anything 3 is not installed. Install it via:\n"
             "  pip install --no-build-isolation git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
         ) from exc
+
+    try:
+        from depth_anything_3.utils.logger import logger as da3_logger
+
+        if hasattr(da3_logger, "set_level"):
+            da3_logger.set_level("ERROR")
+        elif hasattr(da3_logger, "level"):
+            da3_logger.level = 40  # logging.ERROR
+    except Exception:
+        pass
 
     repo_id = _DA3_PRESETS.get(depth_model.lower(), depth_model)
     return DepthAnything3.from_pretrained(repo_id)
