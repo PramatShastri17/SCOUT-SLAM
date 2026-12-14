@@ -92,6 +92,7 @@ class GaussianPacket:
         gtcolor=None,
         gtdepth=None,
         rendered_img=None,
+        feat_map=None,
         ssim_map=None,
         u_map=None,
         u_track=None,
@@ -103,6 +104,7 @@ class GaussianPacket:
         full_traj_gt=None
     ):
         self.has_gaussians = False
+        self.feat_rgb = None
         if gaussians is not None:
             self.has_gaussians = True
             self.get_xyz = gaussians.get_xyz.detach().clone()
@@ -112,6 +114,12 @@ class GaussianPacket:
             self.get_rotation = gaussians.get_rotation.detach().clone()
             self.max_sh_degree = gaussians.max_sh_degree
             self.get_features = gaussians.get_features.detach().clone()
+            if hasattr(gaussians, "feat_16") and hasattr(gaussians, "feature_to_rgb"):
+                self.feat_rgb = (
+                    gaussians.feature_to_rgb(gaussians.feat_16.detach(), channel_dim=-1)
+                    .half()
+                    .contiguous()
+                )
 
             self._rotation = gaussians._rotation.detach().clone()
             self.rotation_activation = torch.nn.functional.normalize
@@ -123,6 +131,7 @@ class GaussianPacket:
         self.gtcolor = self.resize_img(gtcolor, 320)
         self.gtdepth = self.resize_img(gtdepth, 320)
         self.rendered_img = self.resize_img(rendered_img, 320)
+        self.feat_map = self.resize_img(feat_map, 320)
         self.ssim_map = self.resize_img(ssim_map, 320)
         self.u_map = self.resize_img(u_map, 320)
         self.u_track = self.resize_img(u_track, 320)

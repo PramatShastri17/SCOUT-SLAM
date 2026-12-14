@@ -389,7 +389,12 @@ class Mapper(object):
             "octree_final_iters", mapping_config.get("final_refine_iters", 20000)
         )
 
-    def _render(self, viewpoint: Camera, render_features: bool = False):
+    def _render(
+        self,
+        viewpoint: Camera,
+        render_features: bool = False,
+        render_feature_rgb: bool = False,
+    ):
         if self.use_octree:
             return render_octree(
                 viewpoint,
@@ -397,6 +402,7 @@ class Mapper(object):
                 self.pipeline_params,
                 self.background,
                 render_features=render_features,
+                render_feature_rgb=render_feature_rgb,
             )
         return render(
             viewpoint, self.gaussians, self.pipeline_params, self.background
@@ -914,10 +920,18 @@ class Mapper(object):
 
         viewpoint = self.cameras[video_idx]
 
-        render_pkg = self._render(viewpoint, render_features=False)
+        render_pkg = self._render(
+            viewpoint, render_features=False, render_feature_rgb=self.use_octree
+        )
         rendered_img = render_pkg["render"].detach()
-        gt_image = viewpoint.original_image.to(self.device)
-        ssim_map = torch.abs(rendered_img - gt_image).mean(dim=0).cpu().numpy()
+        feat_rgb = render_pkg.get("feat_rgb")
+        if feat_rgb is not None:
+            feat_map = feat_rgb.detach().cpu().numpy()
+            ssim_map = None
+        else:
+            gt_image = viewpoint.original_image.to(self.device)
+            feat_map = None
+            ssim_map = torch.abs(rendered_img - gt_image).mean(dim=0).cpu().numpy()
         rendered_img = rendered_img.cpu().numpy()
 
         u_map, u_track = self.get_viewpoint_uncertainty_no_grad(viewpoint)
@@ -957,6 +971,7 @@ class Mapper(object):
                 gtcolor=viewpoint.original_image.detach().cpu().squeeze(),
                 gtdepth=viewpoint.depth,
                 rendered_img=rendered_img,
+                feat_map=feat_map,
                 ssim_map=ssim_map,
                 u_map=u_map,
                 u_track=u_track,
@@ -2125,13 +2140,18 @@ class Mapper(object):
         """
         viewpoint = self.cameras[keyframe_idx]
         if precomputed_render is None:
-            render_pkg = self._render(viewpoint, render_features=False)
+            render_pkg = self._render(
+                viewpoint, render_features=False, render_feature_rgb=self.use_octree
+            )
         else:
             render_pkg = precomputed_render
         (rendered_img, rendered_depth,) = (
             render_pkg["render"].detach(),
             render_pkg["depth"].detach(),
         )
+        feat_rgb = render_pkg.get("feat_rgb")
+        if feat_rgb is not None:
+            feat_rgb = torch.clamp(feat_rgb.detach(), 0.0, 1.0)
         if self.config["mapping"]["full_resolution"]:
             rendered_depth = F.interpolate(
                 rendered_depth.unsqueeze(0), viewpoint.depth.shape, mode="bicubic"
@@ -2162,17 +2182,20 @@ class Mapper(object):
             u_map = u_map.cpu().squeeze(0)
             u_track = u_track.cpu().squeeze(0)
 
-            # SSIM loss
-            opacity = render_pkg["opacity"].detach().squeeze()
-            ssim_loss = self._get_uncertainty_ssim_loss_vis(
-                gt_image, rendered_img, opacity
-            )
-            ssim_loss = ssim_loss.cpu().squeeze(0)
+            if feat_rgb is None:
+                # Legacy fallback when semantic octree feature map is unavailable
+                opacity = render_pkg["opacity"].detach().squeeze()
+                ssim_loss = self._get_uncertainty_ssim_loss_vis(
+                    gt_image, rendered_img, opacity
+                )
+                ssim_loss = ssim_loss.cpu().squeeze(0)
+            else:
+                ssim_loss = None
         else:
             # All white
             u_map = torch.ones_like(rendered_img[0])
             u_track = torch.ones_like(rendered_img[0])
-            ssim_loss = torch.ones_like(rendered_img[0])
+            ssim_loss = torch.ones_like(rendered_img[0]) if feat_rgb is None else None
 
         # Make the plot
         # Determine Plot Aspect Ratio
@@ -2181,7 +2204,7 @@ class Mapper(object):
         fig_width = 12
         fig_width = fig_width * aspect_ratio
 
-        # Plot 2x3 grid: Ground Truth RGB, Rendered RGB, SSIM Loss, u_aligned_max, u_map, u_track
+        # Plot 2x3 grid: GT RGB, Rendered RGB, Rendered Feature Map (PCA), Depth, u_map, u_track
         fig, axs = plt.subplots(2, 3, figsize=(fig_width, fig_height))
         axs[0, 0].imshow(gt_image.cpu().permute(1, 2, 0))
         axs[0, 0].set_title("Ground Truth RGB", fontsize=16)
@@ -2195,8 +2218,12 @@ class Mapper(object):
         else:
             axs[0, 1].set_title("Rendered RGB, PSNR: {:.2f}".format(psnr_score.item()), fontsize=16)
         
-        axs[0, 2].imshow(ssim_loss, cmap='jet', vmin=0, vmax=5)
-        axs[0, 2].set_title("SSIM Loss", fontsize=16)
+        if feat_rgb is not None:
+            axs[0, 2].imshow(feat_rgb.cpu().permute(1, 2, 0))
+            axs[0, 2].set_title("Rendered Feature Map (PCA)", fontsize=16)
+        else:
+            axs[0, 2].imshow(ssim_loss, cmap='jet', vmin=0, vmax=5)
+            axs[0, 2].set_title("SSIM Loss", fontsize=16)
 
         # Plot the rendered depth
         axs[1, 0].imshow(rendered_depth.cpu().squeeze(), cmap='jet', vmin=0, vmax=depth_max)
@@ -2272,7 +2299,11 @@ class Mapper(object):
         
         for kf_idx in self.video_idxs:
             viewpoint = self.cameras[kf_idx]
-            render_pkg = self._render(viewpoint, render_features=False)
+            render_pkg = self._render(
+                viewpoint,
+                render_features=False,
+                render_feature_rgb=(plot_dir is not None and self.use_octree),
+            )
             rendered_img = torch.clamp(render_pkg["render"].detach(), 0.0, 1.0)
             gt_image = viewpoint.original_image
             
@@ -2574,16 +2605,30 @@ class Mapper(object):
         elif len(traj_pts) > 0 and valid[-1]:
             cv2.circle(spec_img_resized, tuple(points_2d[-1]), 6, (0, 0, 255), -1, cv2.LINE_AA)
 
-        # --- EGOCENTRIC 2x2 GRID (RIGHT SIDE) ---
+        # --- EGOCENTRIC GRID (RIGHT SIDE) ---
         with torch.no_grad():
-            render_pkg = self._render(camera, render_features=False)
+            render_pkg = self._render(
+                camera, render_features=False, render_feature_rgb=self.use_octree
+            )
         rendered_image = render_pkg["render"]
+        feat_rgb_t = render_pkg.get("feat_rgb")
 
         gt_img = gt_color.cpu().permute(1, 2, 0).numpy()
         gt_img = (np.clip(gt_img, 0, 1) * 255).astype(np.uint8)
 
         rend_img = rendered_image.detach().cpu().permute(1, 2, 0).numpy()
         rend_img = (np.clip(rend_img, 0, 1) * 255).astype(np.uint8)
+
+        if feat_rgb_t is not None:
+            feat_img = feat_rgb_t.detach().cpu().permute(1, 2, 0).numpy()
+            feat_img = (np.clip(feat_img, 0, 1) * 255).astype(np.uint8)
+            rend_depth = render_pkg["depth"].detach().cpu().squeeze().numpy()
+            valid_d = rend_depth[rend_depth > 0]
+            d_max = float(np.clip(np.percentile(valid_d, 98), 2.0, 50.0)) if valid_d.size > 0 else 10.0
+            depth_colored = imgviz.depth2rgb(rend_depth, min_value=0.0, max_value=d_max, colormap="jet")
+        else:
+            feat_img = None
+            depth_colored = None
 
         if features is not None and self.uncertainty_aware:
             try:
@@ -2601,7 +2646,8 @@ class Mapper(object):
         grid_w_total = 720
         pad_left = 40
         half_w = grid_w_total // 2
-        half_h = int(half_w * (H_orig / W_orig))
+        n_rows_right = 3 if feat_img is not None else 2
+        half_h = min(int(half_w * (H_orig / W_orig)), target_h // n_rows_right)
         
         gt_img = cv2.resize(gt_img, (half_w, half_h))
         rend_img = cv2.resize(rend_img, (half_w, half_h))
@@ -2618,7 +2664,13 @@ class Mapper(object):
 
         top_row = np.hstack((gt_img, rend_img))
         bot_row = np.hstack((uncer_t_overlay, uncer_m_colored))
-        right_grid_tight = np.vstack((top_row, bot_row))
+        if feat_img is not None:
+            depth_colored = cv2.resize(depth_colored, (half_w, half_h))
+            feat_img = cv2.resize(feat_img, (half_w, half_h))
+            mid_row = np.hstack((depth_colored, feat_img))
+            right_grid_tight = np.vstack((top_row, mid_row, bot_row))
+        else:
+            right_grid_tight = np.vstack((top_row, bot_row))
         
         right_canvas = np.zeros((target_h, grid_w_total + pad_left, 3), dtype=np.uint8)
         y_offset = (target_h - right_grid_tight.shape[0]) // 2
@@ -2631,13 +2683,22 @@ class Mapper(object):
         font_scale_small = 0.5
         thick_main = 2
         thick_small = 1
-        
-        cv2.putText(composite, '3D Map Construction (Final Refined Map)', (20, 40), font, font_scale_main, (255, 255, 255), thick_main, cv2.LINE_AA)
-        cv2.putText(composite, 'Ground Truth', (target_w + pad_left + 10, y_offset + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
-        cv2.putText(composite, 'Rendered Image', (target_w + pad_left + half_w + 10, y_offset + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
-            
-        cv2.putText(composite, 'Tracking Uncertainty', (target_w + pad_left + 10, y_offset + half_h + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
-        cv2.putText(composite, 'Mapping Uncertainty', (target_w + pad_left + half_w + 10, y_offset + half_h + 20), font, font_scale_small, (255, 255, 255), thick_small, cv2.LINE_AA)
+
+        def _put_label(img, text, pos, scale, thick):
+            cv2.putText(img, text, pos, font, scale, (0, 0, 0), thick + 2, cv2.LINE_AA)
+            cv2.putText(img, text, pos, font, scale, (255, 255, 255), thick, cv2.LINE_AA)
+
+        _put_label(composite, '3D Map Construction (Final Refined Map)', (20, 40), font_scale_main, thick_main)
+        _put_label(composite, 'Ground Truth', (target_w + pad_left + 10, y_offset + 20), font_scale_small, thick_small)
+        _put_label(composite, 'Rendered Image', (target_w + pad_left + half_w + 10, y_offset + 20), font_scale_small, thick_small)
+        if feat_img is not None:
+            _put_label(composite, 'Rendered Depth', (target_w + pad_left + 10, y_offset + half_h + 20), font_scale_small, thick_small)
+            _put_label(composite, 'Rendered Feature Map (PCA)', (target_w + pad_left + half_w + 10, y_offset + half_h + 20), font_scale_small, thick_small)
+            _put_label(composite, 'Tracking Uncertainty', (target_w + pad_left + 10, y_offset + 2 * half_h + 20), font_scale_small, thick_small)
+            _put_label(composite, 'Mapping Uncertainty', (target_w + pad_left + half_w + 10, y_offset + 2 * half_h + 20), font_scale_small, thick_small)
+        else:
+            _put_label(composite, 'Tracking Uncertainty', (target_w + pad_left + 10, y_offset + half_h + 20), font_scale_small, thick_small)
+            _put_label(composite, 'Mapping Uncertainty', (target_w + pad_left + half_w + 10, y_offset + half_h + 20), font_scale_small, thick_small)
         
         info_text = f'KF {video_idx} | Frame {frame_idx} | Gaussians: {self.gaussians.get_xyz.shape[0]}'
         cv2.putText(composite, info_text, (20, target_h - 20), font, font_scale_main, (200, 255, 200), thick_main, cv2.LINE_AA)

@@ -554,20 +554,6 @@ class DepthVideo:
                                 grid[..., 0] = 2.0 * grid[..., 0] / (W_s - 1) - 1.0
                                 grid[..., 1] = 2.0 * grid[..., 1] / (H_s - 1) - 1.0
 
-                                d_tgt_sample = F.grid_sample(
-                                    self.disps[jj_filtered].unsqueeze(1),
-                                    grid,
-                                    mode='nearest',
-                                    padding_mode='zeros',
-                                    align_corners=True,
-                                ).squeeze(1)
-                                not_occluded = (
-                                    (ii_filtered[:, None, None] == jj_filtered[:, None, None])
-                                    | (d_tgt_sample <= 1e-5)
-                                    | (Z_target <= (1.20 / d_tgt_sample.clamp_min(1e-5)))
-                                )
-                                geom_valid = geom_valid & not_occluded
-
                                 chunk_size = 200
                                 sce_f_list = []
                                 for start_idx in range(0, len(ii_filtered), chunk_size):
@@ -595,8 +581,7 @@ class DepthVideo:
                                 self.cached_jj_filtered = jj_filtered.clone()
 
                             if not self.is_initialized and self._sce_ba_call_count >= 4:
-                                # Frame-0 dynamic bootstrap: use cross-frame occlusion-gated SCE across warmup KFs
-                                # to downweight moving actors during Stage-1 BA AND seed MUNet before first Octree fusion.
+                                # Frame-0 warmup BA protection: downweight moving actors via cross-frame SCE before mapper init.
                                 cross = ii_filtered != jj_filtered
                                 if cross.any():
                                     ii_c = ii_filtered[cross]
@@ -636,23 +621,21 @@ class DepthVideo:
 
                                 unique_srcs, inv_idx = torch.unique(ii_filtered, return_inverse=True)
                                 if len(unique_srcs) > 0:
-                                    n_unique = len(unique_srcs)
                                     valid_f = geom_valid.float()
                                     sce_clean = torch.clamp(6.0 * torch.relu(sce_f - 0.12), 0.0, 5.0)
-                                    S_sum = torch.zeros((n_unique, H_s, W_s), dtype=torch.float32, device=self.device)
-                                    V_cnt = torch.zeros((n_unique, H_s, W_s), dtype=torch.float32, device=self.device)
-                                    S_sum.index_add_(0, inv_idx, sce_clean * valid_f)
-                                    V_cnt.index_add_(0, inv_idx, valid_f)
                                     feats_bhwc = self.dino_feats_resize[unique_srcs].float().permute(0, 2, 3, 1)
 
                                     with torch.enable_grad():
                                         self.tracker_net.train()
-                                        u = self.tracker_net(feats_bhwc)
-                                        # Pure textbook NLL matching Mapper scale (occluded background pixels have V_cnt=0 -> decay to MUNet W_0)
-                                        total_loss = (
-                                            (S_sum / (u ** 2 + 1e-6) + V_cnt * torch.log(u + 1e-6)).sum(dim=(1, 2))
-                                            / V_cnt.sum(dim=(1, 2)).clamp_min(1.0)
-                                        ).sum()
+                                        u = self.tracker_net(feats_bhwc)  # [n_unique, H_s, W_s]
+                                        u_edges = u[inv_idx]              # [E, H_s, W_s]
+                                        # Per-edge textbook NLL summed over all edges (each edge is one NLL term)
+                                        nll_edges = (
+                                            sce_clean / (u_edges ** 2 + 1e-6)
+                                            + torch.log(u_edges + 1e-6)
+                                        ) * valid_f
+                                        edge_losses = nll_edges.sum(dim=(1, 2)) / valid_f.sum(dim=(1, 2)).clamp_min(1.0)
+                                        total_loss = edge_losses.sum()
                                         self.tracker_optimizer.zero_grad(set_to_none=True)
                                         total_loss.backward()
                                         self.tracker_optimizer.step()

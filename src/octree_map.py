@@ -91,6 +91,8 @@ class OctreeFeatureMap:
 
         self.pca_mean: Optional[torch.Tensor] = None
         self.pca_proj: Optional[torch.Tensor] = None
+        self.pca_vis_min: Optional[torch.Tensor] = None
+        self.pca_vis_max: Optional[torch.Tensor] = None
         self.optimizer: Optional[torch.optim.Optimizer] = None
         self.kf_c2w: Dict[int, torch.Tensor] = {}
         self.reset()
@@ -120,6 +122,8 @@ class OctreeFeatureMap:
 
         self.pca_mean = None
         self.pca_proj = None
+        self.pca_vis_min = None
+        self.pca_vis_max = None
         self.optimizer = None
         self.kf_c2w = {}
 
@@ -277,6 +281,29 @@ class OctreeFeatureMap:
             return
         _, _, V = torch.pca_lowrank(centered.float(), q=d, center=False)
         self.pca_proj = V[:, :d].detach().contiguous().to(self.device)
+        proj_vis = F.normalize(centered.float() @ self.pca_proj, p=2, dim=-1, eps=1e-6)[:, :3]
+        q_lo = torch.quantile(proj_vis, 0.02, dim=0)
+        q_hi = torch.quantile(proj_vis, 0.98, dim=0)
+        span = torch.clamp(q_hi - q_lo, min=0.1)
+        self.pca_vis_min = q_lo.detach().contiguous()
+        self.pca_vis_max = (q_lo + span).detach().contiguous()
+
+    @torch.no_grad()
+    def feature_to_rgb(self, feat: torch.Tensor, channel_dim: int = -1) -> torch.Tensor:
+        """Map top-3 PCA feature channels to temporally-consistent RGB in [0, 1]."""
+        if channel_dim == 0:
+            pc3 = feat[:3]
+            view_shape = (3, 1, 1)
+        else:
+            pc3 = feat[..., :3]
+            view_shape = (1,) * (pc3.ndim - 1) + (3,)
+        if self.pca_vis_min is not None and self.pca_vis_max is not None:
+            lo = self.pca_vis_min.to(device=pc3.device, dtype=pc3.dtype).view(*view_shape)
+            hi = self.pca_vis_max.to(device=pc3.device, dtype=pc3.dtype).view(*view_shape)
+        else:
+            lo = -0.45
+            hi = 0.45
+        return torch.clamp((pc3 - lo) / (hi - lo + 1e-6), 0.0, 1.0)
 
     @torch.no_grad()
     def project_features(self, dino_feat: torch.Tensor) -> torch.Tensor:

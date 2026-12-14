@@ -203,15 +203,22 @@ class SLAM_GUI:
         self.opacity_chbox.checked = False
         chbox_tile_geometry.add_child(self.opacity_chbox)
 
+        self.feature_chbox = gui.Checkbox("Feature Map")
+        self.feature_chbox.checked = False
+        chbox_tile_geometry.add_child(self.feature_chbox)
+
+        chbox_tile_shader = gui.Horiz(0.5 * em, gui.Margins(margin))
+
         self.time_shader_chbox = gui.Checkbox("Time Shader")
         self.time_shader_chbox.checked = False
-        chbox_tile_geometry.add_child(self.time_shader_chbox)
+        chbox_tile_shader.add_child(self.time_shader_chbox)
 
         self.elipsoid_chbox = gui.Checkbox("Elipsoid Shader")
         self.elipsoid_chbox.checked = False
-        chbox_tile_geometry.add_child(self.elipsoid_chbox)
+        chbox_tile_shader.add_child(self.elipsoid_chbox)
 
         self.panel.add_child(chbox_tile_geometry)
+        self.panel.add_child(chbox_tile_shader)
 
         slider_tile = gui.Horiz(0.5 * em, gui.Margins(margin))
         slider_label = gui.Label("Gaussian Scale (0-1)")
@@ -240,7 +247,7 @@ class SLAM_GUI:
         self.in_original_img_widget = gui.ImageWidget()
         self.in_rendered_img_widget = gui.ImageWidget()
         self.in_depth_widget = gui.ImageWidget()
-        self.in_ssim_widget = gui.ImageWidget()
+        self.in_feat_map_widget = gui.ImageWidget()
         self.in_u_map_widget = gui.ImageWidget()
         self.in_u_track_widget = gui.ImageWidget()
 
@@ -251,8 +258,8 @@ class SLAM_GUI:
         tab_info.add_child(self.in_rendered_img_widget)
         tab_info.add_child(gui.Label("Depth Map"))
         tab_info.add_child(self.in_depth_widget)
-        tab_info.add_child(gui.Label("L1 Error Map"))
-        tab_info.add_child(self.in_ssim_widget)
+        tab_info.add_child(gui.Label("Rendered Feature Map"))
+        tab_info.add_child(self.in_feat_map_widget)
         tab_info.add_child(gui.Label("Mapping Uncertainty"))
         tab_info.add_child(self.in_u_map_widget)
         tab_info.add_child(gui.Label("Tracking Uncertainty"))
@@ -545,7 +552,12 @@ class SLAM_GUI:
             colored = colored.byte().permute(1, 2, 0).contiguous().cpu().numpy()
             widget.update_image(o3d.geometry.Image(colored))
 
-        _render_map_to_widget(gaussian_packet.ssim_map, self.in_ssim_widget, max_val=0.5)
+        if getattr(gaussian_packet, "feat_map", None) is not None:
+            rgb = torch.clamp(torch.as_tensor(gaussian_packet.feat_map), min=0, max=1.0) * 255
+            rgb = rgb.byte().permute(1, 2, 0).contiguous().cpu().numpy()
+            self.in_feat_map_widget.update_image(o3d.geometry.Image(rgb))
+        elif gaussian_packet.ssim_map is not None:
+            _render_map_to_widget(gaussian_packet.ssim_map, self.in_feat_map_widget, max_val=0.5)
         _render_map_to_widget(gaussian_packet.u_map, self.in_u_map_widget)
         # We now visualize (1.0 - BA_weight), which strictly ranges from 0.0 to ~0.99.
         # Max_val=1.0 ensures dynamic objects hit the top of the Red scale perfectly.
@@ -648,6 +660,26 @@ class SLAM_GUI:
 
     def rasterise(self, current_cam):
         if (
+            self.feature_chbox.checked
+            and self.gaussian_cur is not None
+            and type(self.gaussian_cur) == GaussianPacket
+            and getattr(self.gaussian_cur, "feat_rgb", None) is not None
+        ):
+            features = self.gaussian_cur.get_features
+            feat_sh = torch.zeros_like(features)
+            feat_sh[:, 0, :] = (
+                self.gaussian_cur.feat_rgb.to(device=features.device, dtype=features.dtype) - 0.5
+            ) / 0.28209479177387814
+            self.gaussian_cur.get_features = feat_sh
+            rendering_data = render(
+                current_cam,
+                self.gaussian_cur,
+                self.pipe,
+                self.background,
+                self.scaling_slider.double_value,
+            )
+            self.gaussian_cur.get_features = features
+        elif (
             self.time_shader_chbox.checked
             and self.gaussian_cur is not None
             and type(self.gaussian_cur) == GaussianPacket
@@ -732,7 +764,14 @@ class SLAM_GUI:
             self.gaussians_gl.opacity = self.gaussian_cur.get_opacity.cpu().numpy()
             self.gaussians_gl.scale = self.gaussian_cur.get_scaling.cpu().numpy()
             self.gaussians_gl.rot = self.gaussian_cur.get_rotation.cpu().numpy()
-            self.gaussians_gl.sh = self.gaussian_cur.get_features.cpu().numpy()[:, 0, :]
+            if (
+                self.feature_chbox.checked
+                and getattr(self.gaussian_cur, "feat_rgb", None) is not None
+            ):
+                feat_rgb_np = self.gaussian_cur.feat_rgb.float().cpu().numpy()
+                self.gaussians_gl.sh = (feat_rgb_np - 0.5) / 0.28209479177387814
+            else:
+                self.gaussians_gl.sh = self.gaussian_cur.get_features.cpu().numpy()[:, 0, :]
 
             self.update_activated_renderer_state(self.gaussians_gl)
             self.g_renderer.sort_and_update(self.g_camera)

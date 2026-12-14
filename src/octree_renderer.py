@@ -18,10 +18,12 @@ def render_octree(
     bg_color: torch.Tensor,
     scaling_modifier: float = 1.0,
     render_features: bool = True,
+    render_feature_rgb: bool = False,
 ) -> dict:
     """
-    Render RGB (with autograd) + 16-channel PCA DINO features (no_grad) from OctreeFeatureMap
+    Render RGB (with autograd) + D-channel PCA DINO features (no_grad) from OctreeFeatureMap
     composited over the S^2 equirectangular sky shell. Never returns None.
+    When render_feature_rgb=True, also renders a crisp full-res top-3 PCA RGB visualization in 1 pass.
     """
     sky_feat, sky_rgb, sky_op = pc.query_sky(viewpoint_camera)
     H = int(viewpoint_camera.image_height)
@@ -31,9 +33,14 @@ def render_octree(
 
     if pc.get_xyz.shape[0] == 0:
         empty_render = torch.where(sky_op > 0.0, sky_rgb, bg_color.view(3, 1, 1))
+        empty_feat_rgb = None
+        if render_feature_rgb:
+            sky_feat_rgb = pc.feature_to_rgb(sky_feat, channel_dim=0)
+            empty_feat_rgb = torch.where(sky_op > 0.0, sky_feat_rgb, bg_color.view(3, 1, 1))
         return {
             "render": empty_render,
             "feat_16": sky_feat if render_features else None,
+            "feat_rgb": empty_feat_rgb,
             "depth": torch.zeros((1, H, W), dtype=torch.float32, device=dev),
             "opacity": torch.zeros((1, H, W), dtype=torch.float32, device=dev),
             "total_opacity": sky_op,
@@ -186,9 +193,55 @@ def render_octree(
     comp_rgb = rendered_rgb + (1.0 - op_det) * sky_delta
     total_opacity = torch.clamp(op_det + (1.0 - op_det) * sky_op, 0.0, 1.0)
 
+    # Pass 3 (optional, no_grad): full-res top-3 PCA semantic feature RGB in 1 raster pass
+    comp_feat_rgb = None
+    if render_feature_rgb:
+        with torch.no_grad():
+            feat_rgb_3d = pc.feature_to_rgb(pc.feat_16.detach(), channel_dim=-1).contiguous()
+            vis_settings = GaussianRasterizationSettings(
+                image_height=H,
+                image_width=W,
+                tanfovx=tanfovx,
+                tanfovy=tanfovy,
+                bg=bg_color,
+                scale_modifier=scaling_modifier,
+                viewmatrix=viewpoint_camera.world_view_transform,
+                projmatrix=viewpoint_camera.full_proj_transform,
+                projmatrix_raw=viewpoint_camera.projection_matrix,
+                sh_degree=0,
+                campos=viewpoint_camera.camera_center,
+                prefiltered=False,
+                debug=False,
+            )
+            vis_rasterizer = GaussianRasterizer(raster_settings=vis_settings)
+            rendered_feat_rgb, _, _, _, _ = vis_rasterizer(
+                means3D=means3D.detach(),
+                means2D=torch.zeros_like(means3D.detach()),
+                shs=None,
+                colors_precomp=feat_rgb_3d,
+                opacities=opacities.detach(),
+                scales=scales.detach() if scales is not None else None,
+                rotations=rotations.detach() if rotations is not None else None,
+                cov3D_precomp=cov3D_precomp.detach() if cov3D_precomp is not None else None,
+                theta=(
+                    viewpoint_camera.cam_rot_delta.detach()
+                    if viewpoint_camera.cam_rot_delta is not None
+                    else None
+                ),
+                rho=(
+                    viewpoint_camera.cam_trans_delta.detach()
+                    if viewpoint_camera.cam_trans_delta is not None
+                    else None
+                ),
+            )
+            sky_feat_rgb = pc.feature_to_rgb(sky_feat, channel_dim=0)
+            sky_feat_delta = sky_op * (sky_feat_rgb - bg_color.view(3, 1, 1))
+            comp_feat_rgb = torch.clamp(rendered_feat_rgb + (1.0 - op_det) * sky_feat_delta, 0.0, 1.0)
+
     return {
         "render": comp_rgb,
         "feat_16": comp_feat,
+        "feat_rgb": comp_feat_rgb,
         "depth": depth,
         "opacity": opacity,
         "total_opacity": total_opacity,

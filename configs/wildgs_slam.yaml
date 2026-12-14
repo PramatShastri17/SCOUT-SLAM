@@ -136,8 +136,6 @@ tracking:
   uncertainty_params:
     activate: True
     sce_stride: 1
-    use_occlusion_check: True
-    occlusion_thresh: 1.20
     lora_lr: 1.5e-4   # Per-BA adaptation step on top of fresh per-BA MUNet snapshot
     lora_wd: 0.25
     lora_rank: 8

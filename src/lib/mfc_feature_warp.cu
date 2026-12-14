@@ -248,21 +248,6 @@ __global__ void sce_indexed_warp_kernel(
     bool p01_valid = (x0 >= 0 && x0 < W && y1 >= 0 && y1 < H);
     bool p11_valid = (x1 >= 0 && x1 < W && y1 >= 0 && y1 < H);
 
-    // Asymmetric 3D occlusion gate: if source point projects >20% behind target's local foreground surface,
-    // it is occluded in tgt_idx (e.g. static wall behind a moving actor) and should not penalize source.
-    if (src_idx != tgt_idx) {
-        float d_tgt_max = 0.0f;
-        if (p00_valid) d_tgt_max = fmaxf(d_tgt_max, disps[tgt_idx][y0][x0]);
-        if (p10_valid) d_tgt_max = fmaxf(d_tgt_max, disps[tgt_idx][y0][x1]);
-        if (p01_valid) d_tgt_max = fmaxf(d_tgt_max, disps[tgt_idx][y1][x0]);
-        if (p11_valid) d_tgt_max = fmaxf(d_tgt_max, disps[tgt_idx][y1][x1]);
-        if (d_tgt_max > 1e-5f && X1[2] > (1.20f / d_tgt_max)) {
-            sce_f[e][h][w] = 0.0f;
-            geom_valid[e][h][w] = false;
-            return;
-        }
-    }
-
     float dot_product = 0.0f;
     float norm_ii = 0.0f;
     float norm_jj = 0.0f;
