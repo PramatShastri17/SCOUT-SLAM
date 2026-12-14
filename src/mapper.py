@@ -1052,7 +1052,9 @@ class Mapper(object):
                     w_static = self._compute_static_weight(video_idx, vp)
                     feat_16 = self.gaussians.project_features(vp.features)
                     c2w = self._viewpoint_c2w(vp)
-                    self.gaussians.fuse_keyframe(vp, video_idx, c2w, w_static, feat_16)
+                    self.gaussians.fuse_keyframe(
+                        vp, video_idx, c2w, w_static, feat_16, allow_coarsen=False
+                    )
             self.current_window = self.current_window[-self.window_size :]
             self._update_occ_aware_visibility(self.current_window)
             self.printer.print("Initialized octree map", FontColor.MAPPER)
@@ -1677,25 +1679,35 @@ class Mapper(object):
             all_valid_kfs = [
                 kf_idx for kf_idx in self.cameras.keys() if self.is_kf.get(kf_idx, False)
             ]
-            # Backfill any missed early static surfaces & carve residual ghosts using Final-BA poses + converged MUNet
+            # Backfill unmapped static gaps (opacity < 0.5) & carve residual foreground ghosts using Final-BA poses + MUNet
             if self.uncertainty_aware and self._munet_trained:
-                for kf_idx in all_valid_kfs:
-                    vp = self.cameras[kf_idx]
-                    w_static = self._compute_static_weight(kf_idx, vp)
-                    if vp.features is not None:
-                        feat_16 = self.gaussians.project_features(vp.features)
-                    else:
-                        feat_16 = torch.zeros(
-                            (
-                                max(1, vp.image_height // 14),
-                                max(1, vp.image_width // 14),
-                                16,
-                            ),
-                            dtype=torch.float32,
-                            device=self.device,
+                with torch.no_grad():
+                    for kf_idx in all_valid_kfs:
+                        vp = self.cameras[kf_idx]
+                        occ_pkg = self._render(vp, render_features=False)
+                        ren_op = occ_pkg["opacity"].squeeze(0)
+                        ren_d = occ_pkg["depth"].squeeze(0)
+                        ref_d = torch.as_tensor(vp.depth, dtype=torch.float32, device=self.device)
+                        if ref_d.ndim == 3:
+                            ref_d = ref_d.squeeze(0)
+                        need_fill_or_carve = ((ren_op < 0.5) | (ren_d < 0.80 * ref_d)).float()
+                        w_static = self._compute_static_weight(kf_idx, vp) * need_fill_or_carve
+                        if vp.features is not None:
+                            feat_16 = self.gaussians.project_features(vp.features)
+                        else:
+                            feat_16 = torch.zeros(
+                                (
+                                    max(1, vp.image_height // 14),
+                                    max(1, vp.image_width // 14),
+                                    self.gaussians.feat_dim,
+                                ),
+                                dtype=torch.float32,
+                                device=self.device,
+                            )
+                        c2w = self._viewpoint_c2w(vp)
+                        self.gaussians.fuse_keyframe(
+                            vp, kf_idx, c2w, w_static, feat_16, allow_coarsen=False
                         )
-                    c2w = self._viewpoint_c2w(vp)
-                    self.gaussians.fuse_keyframe(vp, kf_idx, c2w, w_static, feat_16)
 
             self.gaussians._refresh_optimizer()
             self._rebuild_keyframe_optimizers(all_valid_kfs)

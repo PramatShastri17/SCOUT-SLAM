@@ -68,7 +68,10 @@ class OctreeFeatureMap:
         self.base_voxel_size = float(oct_cfg.get("base_voxel_size", 0.02))
         self.num_levels = min(int(oct_cfg.get("num_levels", 9)), 16)
         self.feat_dim = max(3, int(oct_cfg.get("feat_dim", 32)))
-        self.max_anchors = int(oct_cfg.get("max_anchors", 600000))
+        self.dynamic_coarsen = bool(oct_cfg.get("dynamic_coarsen", True))
+        self.coarsen_every_n_kfs = max(1, int(oct_cfg.get("coarsen_every_n_kfs", 4)))
+        self.coarsen_min_kf_age = max(1, int(oct_cfg.get("coarsen_min_kf_age", 12)))
+        self.coarsen_min_siblings = max(2, int(oct_cfg.get("coarsen_min_siblings", 3)))
         self.far_depth = float(oct_cfg.get("far_depth", 80.0))
         self.insert_thresh = float(oct_cfg.get("insert_thresh", 0.25))
         self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 1.20))
@@ -299,118 +302,6 @@ class OctreeFeatureMap:
         self.n_obs = self.n_obs[keep]
         return fdc
 
-    def _merge_duplicate_keys(self, f_dc_work: torch.Tensor) -> torch.Tensor:
-        """Sort by key (keeping max-weight representative first) and merge duplicate voxel keys."""
-        if self.keys.shape[0] <= 1:
-            return f_dc_work
-        w_order = torch.argsort(self.weight_sum.squeeze(-1), descending=True)
-        k_order = torch.argsort(self.keys[w_order], stable=True)
-        order = w_order[k_order]
-        f_dc_work = self._filter_anchors(order, f_dc_work)
-
-        if not bool((self.keys[1:] == self.keys[:-1]).any().item()):
-            return f_dc_work
-
-        uniq_keys, inv = torch.unique_consecutive(self.keys, return_inverse=True)
-        M_u = uniq_keys.shape[0]
-        is_first = torch.ones(self.keys.shape[0], dtype=torch.bool, device=self.device)
-        is_first[1:] = self.keys[1:] != self.keys[:-1]
-        rep = torch.where(is_first)[0]
-
-        w = self.weight_sum
-        W_u = torch.zeros((M_u, 1), dtype=torch.float32, device=self.device).index_add_(0, inv, w)
-        W_safe = W_u.clamp_min(1e-6)
-        xyz_u = (
-            torch.zeros((M_u, 3), dtype=torch.float32, device=self.device).index_add_(
-                0, inv, self._xyz.detach() * w
-            )
-            / W_safe
-        )
-        feat_u = F.normalize(
-            torch.zeros((M_u, self.feat_dim), dtype=torch.float32, device=self.device).index_add_(
-                0, inv, self.feat_16 * w
-            ),
-            p=2,
-            dim=-1,
-            eps=1e-6,
-        )
-        fdc_u = (
-            torch.zeros((M_u, 3), dtype=torch.float32, device=self.device).index_add_(
-                0, inv, f_dc_work.squeeze(1) * w
-            )
-            / W_safe
-        ).unsqueeze(1)
-        lo_u = torch.clamp(
-            torch.zeros((M_u, 1), dtype=torch.float32, device=self.device).index_add_(
-                0, inv, self.log_odds.detach() * w
-            )
-            / W_safe,
-            self.min_log_odds,
-            self.max_log_odds,
-        )
-        n_obs_u = torch.zeros((M_u,), dtype=torch.int32, device=self.device).index_add_(0, inv, self.n_obs)
-
-        self._filter_anchors(rep, f_dc_work)
-        self.keys = uniq_keys
-        self._xyz = xyz_u
-        self.feat_16 = feat_u
-        self.log_odds = lo_u
-        self.weight_sum = torch.clamp(W_u, max=20.0)
-        self.n_obs = n_obs_u
-        return fdc_u
-
-    def _coarsen_to_budget(self, kf_id: int, f_dc_work: torch.Tensor) -> torch.Tensor:
-        """
-        True Octree LOD Coarsening: instead of deleting previous Gaussians (which leaves black
-        holes along the past trajectory or erases distant buildings), merge oldest fine-level
-        sibling anchors up 1 octree level and scale their surfels by 2x to stay watertight.
-        """
-        for _ in range(6):
-            m = self.keys.shape[0]
-            if m <= self.max_anchors:
-                break
-            coarsenable = self.anchor_level < (self.num_levels - 1)
-            if not coarsenable.any():
-                break
-
-            min_lvl = int(self.anchor_level[coarsenable].min().item())
-            target_lvl = min_lvl
-            for cand in range(min_lvl, self.num_levels - 1):
-                cnt = int((self.anchor_level == cand).sum().item())
-                if cnt >= max(2048, int(0.05 * m)):
-                    target_lvl = cand
-                    break
-
-            cand_idx = torch.where(self.anchor_level == target_lvl)[0]
-            if cand_idx.numel() == 0:
-                break
-
-            excess = m - int(0.85 * self.max_anchors)
-            n_coarsen = min(
-                cand_idx.numel(),
-                max(int(0.40 * cand_idx.numel()), int(1.5 * excess)),
-            )
-            kf_ages = self.anchor_kf_id[cand_idx].to(torch.int64)
-            _, oldest_rel = torch.topk(kf_ages, k=n_coarsen, largest=False, sorted=False)
-            sel = cand_idx[oldest_rel]
-
-            self.anchor_level[sel] = self.anchor_level[sel] + 1
-            sc_work = self._scaling.detach().clone()
-            sc_work[sel] = sc_work[sel] + math.log(2.0)
-            self._scaling = sc_work
-
-            self.keys = self._encode_keys(self._xyz.detach(), self.anchor_level)
-            f_dc_work = self._merge_duplicate_keys(f_dc_work)
-
-        # Safety fallback only if budget is still exceeded after coarsening
-        if self.keys.shape[0] > self.max_anchors:
-            perm = torch.randperm(self.keys.shape[0], device=self.device)[: self.max_anchors]
-            keep_mask = torch.zeros(self.keys.shape[0], dtype=torch.bool, device=self.device)
-            keep_mask[perm] = True
-            f_dc_work = self._filter_anchors(keep_mask, f_dc_work)
-
-        return f_dc_work
-
     @torch.no_grad()
     def prune_points(self, mask: torch.Tensor) -> None:
         if self._xyz.shape[0] == 0 or mask.numel() == 0:
@@ -456,6 +347,207 @@ class OctreeFeatureMap:
     # ── Bayesian Fusion & Free-Space Carving ──
 
     @torch.no_grad()
+    def _retire_subdivided_parents(self, f_dc_work: torch.Tensor) -> torch.Tensor:
+        """Retire coarse ancestor cells once >=75% of their surface area is populated by finer children."""
+        if self.keys.shape[0] <= 1:
+            return f_dc_work
+        for dL, min_children in ((1, 3), (2, 12)):
+            if self.keys.shape[0] <= 1:
+                break
+            fine_mask = self.anchor_level < (self.num_levels - dL)
+            if not fine_mask.any():
+                continue
+            anc_keys = self._encode_keys(
+                self._xyz.detach()[fine_mask], self.anchor_level[fine_mask] + dL
+            )
+            uniq_anc, cnt_anc = torch.unique(anc_keys, sorted=True, return_counts=True)
+            covered_anc = uniq_anc[cnt_anc >= min_children]
+            if covered_anc.numel() == 0:
+                continue
+            M_cur = self.keys.shape[0]
+            idx = torch.searchsorted(self.keys, covered_anc)
+            idx_c = torch.clamp(idx, 0, M_cur - 1)
+            hit = (idx < M_cur) & (self.keys[idx_c] == covered_anc)
+            if hit.any():
+                keep = torch.ones(M_cur, dtype=torch.bool, device=self.device)
+                keep[idx_c[hit]] = False
+                f_dc_work = self._filter_anchors(keep, f_dc_work)
+        return f_dc_work
+
+    @torch.no_grad()
+    def _coarsen_far_octree(
+        self,
+        t_c2w: torch.Tensor,
+        focal: float,
+        kf_id: int,
+        f_dc_work: torch.Tensor,
+    ) -> torch.Tensor:
+        """Merge distant fine sibling leaves (>=3 siblings in a 2x2x2 parent cell) into their L+1 octree parent."""
+        if self.keys.shape[0] < self.coarsen_min_siblings:
+            return f_dc_work
+
+        dist = torch.norm(self._xyz.detach() - t_c2w.unsqueeze(0), dim=-1)
+        desired_lvl = torch.clamp(
+            torch.floor(
+                torch.log2(torch.clamp(1.1 * (dist / focal) / self.base_voxel_size, min=1e-6))
+            ).to(torch.int64),
+            0,
+            self.num_levels - 1,
+        )
+        kf_age = int(kf_id) - self.anchor_kf_id.to(torch.int64)
+        cand_mask = (
+            (kf_age >= self.coarsen_min_kf_age)
+            & (self.anchor_level < desired_lvl)
+            & (self.anchor_level < (self.num_levels - 1))
+        )
+        if not cand_mask.any():
+            return f_dc_work
+
+        cand_idx = torch.where(cand_mask)[0]
+        p_keys = self._encode_keys(self._xyz.detach()[cand_idx], self.anchor_level[cand_idx] + 1)
+        _, inv_p, cnt_p = torch.unique(p_keys, sorted=True, return_inverse=True, return_counts=True)
+        merge_grp = cnt_p >= self.coarsen_min_siblings
+        if not merge_grp.any():
+            return f_dc_work
+
+        in_merge = merge_grp[inv_p]
+        m_idx = cand_idx[in_merge]
+        m_pkeys = p_keys[in_merge]
+
+        # Sort merged candidates by descending weight, then stable-sort by parent key to pick group representatives
+        w_m_all = self.weight_sum[m_idx].squeeze(-1)
+        w_ord = torch.argsort(w_m_all, descending=True)
+        k_ord = torch.argsort(m_pkeys[w_ord], stable=True)
+        ord_m = w_ord[k_ord]
+        m_idx = m_idx[ord_m]
+        m_pkeys = m_pkeys[ord_m]
+
+        uniq_m, inv_m = torch.unique_consecutive(m_pkeys, return_inverse=True)
+        G = uniq_m.shape[0]
+        is_first = torch.ones(m_pkeys.shape[0], dtype=torch.bool, device=self.device)
+        if m_pkeys.shape[0] > 1:
+            is_first[1:] = m_pkeys[1:] != m_pkeys[:-1]
+        rep_local = torch.where(is_first)[0]
+        rep_global = m_idx[rep_local]
+
+        w = self.weight_sum[m_idx]
+        W_g = torch.zeros((G, 1), dtype=torch.float32, device=self.device).index_add_(0, inv_m, w)
+        W_safe = W_g.clamp_min(1e-6)
+
+        xyz_g = (
+            torch.zeros((G, 3), dtype=torch.float32, device=self.device).index_add_(
+                0, inv_m, self._xyz.detach()[m_idx] * w
+            )
+            / W_safe
+        )
+        rot_all = self.get_rotation.detach()
+        rot_m = rot_all[m_idx]
+        rot_rep = rot_all[rep_global]
+        sign = torch.where((rot_m * rot_rep[inv_m]).sum(dim=-1, keepdim=True) < 0.0, -1.0, 1.0)
+        rot_g = F.normalize(
+            torch.zeros((G, 4), dtype=torch.float32, device=self.device).index_add_(
+                0, inv_m, rot_m * sign * w
+            ),
+            p=2,
+            dim=-1,
+            eps=1e-6,
+        )
+
+        lvl_g = uniq_m >> 57
+        delta_g = self.base_voxel_size * torch.pow(2.0, lvl_g.float()).unsqueeze(-1)
+        scale_g = torch.log(
+            torch.clamp(torch.cat([1.15 * delta_g, 1.15 * delta_g, 0.25 * delta_g], dim=-1), min=1e-6)
+        )
+        lo_g = torch.clamp(
+            torch.zeros((G, 1), dtype=torch.float32, device=self.device).index_add_(
+                0, inv_m, self.log_odds.detach()[m_idx] * w
+            )
+            / W_safe,
+            self.min_log_odds,
+            self.max_log_odds,
+        )
+        fdc_g = (
+            torch.zeros((G, 3), dtype=torch.float32, device=self.device).index_add_(
+                0, inv_m, f_dc_work[m_idx].squeeze(1) * w
+            )
+            / W_safe
+        ).unsqueeze(1)
+        feat_g = F.normalize(
+            torch.zeros((G, self.feat_dim), dtype=torch.float32, device=self.device).index_add_(
+                0, inv_m, self.feat_16[m_idx] * w
+            ),
+            p=2,
+            dim=-1,
+            eps=1e-6,
+        )
+        nobs_g = torch.zeros((G,), dtype=torch.int32, device=self.device).index_add_(
+            0, inv_m, self.n_obs[m_idx]
+        )
+        kfid_g = self.anchor_kf_id[rep_global]
+        pos_loc_g = self.pos_local[rep_global]
+        rot_loc_g = self.rot_local[rep_global]
+
+        # Remove merged fine children
+        keep = torch.ones(self.keys.shape[0], dtype=torch.bool, device=self.device)
+        keep[m_idx] = False
+        f_dc_work = self._filter_anchors(keep, f_dc_work)
+
+        # Fold into any already-existing parent cells, and insert new parent cells
+        M_rem = self.keys.shape[0]
+        if M_rem > 0:
+            idx = torch.searchsorted(self.keys, uniq_m)
+            idx_c = torch.clamp(idx, 0, M_rem - 1)
+            exists = (idx < M_rem) & (self.keys[idx_c] == uniq_m)
+        else:
+            idx_c = torch.empty((0,), dtype=torch.int64, device=self.device)
+            exists = torch.zeros(G, dtype=torch.bool, device=self.device)
+
+        if exists.any():
+            dst = idx_c[exists]
+            W_old = self.weight_sum[dst]
+            W_add = W_g[exists]
+            W_tot = (W_old + W_add).clamp_min(1e-6)
+            xyz_work = self._xyz.detach().clone()
+            xyz_work[dst] = (W_old * xyz_work[dst] + W_add * xyz_g[exists]) / W_tot
+            self._xyz = xyz_work
+            lo_work = self.log_odds.detach().clone()
+            lo_work[dst] = torch.clamp(
+                (W_old * lo_work[dst] + W_add * lo_g[exists]) / W_tot,
+                self.min_log_odds,
+                self.max_log_odds,
+            )
+            self.log_odds = lo_work
+            f_dc_work[dst] = (
+                W_old.unsqueeze(-1) * f_dc_work[dst] + W_add.unsqueeze(-1) * fdc_g[exists]
+            ) / W_tot.unsqueeze(-1)
+            self.feat_16[dst] = F.normalize(
+                W_old * self.feat_16[dst] + W_add * feat_g[exists], p=2, dim=-1, eps=1e-6
+            )
+            self.weight_sum[dst] = torch.clamp(W_tot, max=20.0)
+            self.n_obs[dst] = self.n_obs[dst] + nobs_g[exists]
+
+        new_p = ~exists
+        if new_p.any():
+            self.keys = torch.cat([self.keys, uniq_m[new_p]], dim=0)
+            self._xyz = torch.cat([self._xyz.detach(), xyz_g[new_p]], dim=0)
+            self._rotation = torch.cat([self._rotation.detach(), rot_g[new_p]], dim=0)
+            self._scaling = torch.cat([self._scaling.detach(), scale_g[new_p]], dim=0)
+            self.log_odds = torch.cat([self.log_odds.detach(), lo_g[new_p]], dim=0)
+            f_dc_work = torch.cat([f_dc_work, fdc_g[new_p]], dim=0)
+            self.feat_16 = torch.cat([self.feat_16, feat_g[new_p]], dim=0)
+            self.weight_sum = torch.cat([self.weight_sum, torch.clamp(W_g[new_p], max=20.0)], dim=0)
+            self.anchor_kf_id = torch.cat([self.anchor_kf_id, kfid_g[new_p]], dim=0)
+            self.anchor_level = torch.cat([self.anchor_level, lvl_g[new_p]], dim=0)
+            self.pos_local = torch.cat([self.pos_local, pos_loc_g[new_p]], dim=0)
+            self.rot_local = torch.cat([self.rot_local, rot_loc_g[new_p]], dim=0)
+            self.n_obs = torch.cat([self.n_obs, nobs_g[new_p]], dim=0)
+
+            order = torch.argsort(self.keys)
+            f_dc_work = self._filter_anchors(order, f_dc_work)
+
+        return f_dc_work
+
+    @torch.no_grad()
     def fuse_keyframe(
         self,
         viewpoint,
@@ -463,6 +555,7 @@ class OctreeFeatureMap:
         c2w: torch.Tensor,
         w_static: torch.Tensor,
         feat_16_hwc: torch.Tensor,
+        allow_coarsen: bool = True,
     ) -> int:
         H = int(viewpoint.image_height)
         W = int(viewpoint.image_width)
@@ -764,10 +857,16 @@ class OctreeFeatureMap:
 
             order = torch.argsort(self.keys)
             f_dc_work = self._filter_anchors(order, f_dc_work)
+            # Dynamic Coarse->Fine refinement: retire coarse parent cells now covered by new fine children
+            f_dc_work = self._retire_subdivided_parents(f_dc_work)
 
-        # Enforce max_anchors via watertight Octree LOD Coarsening (never deletes past regions!)
-        if self.keys.shape[0] > self.max_anchors:
-            f_dc_work = self._coarsen_to_budget(kf_id, f_dc_work)
+        # Dynamic Fine->Coarse LOD merging on the fly (never deletes history; merges distant fine siblings into parent cell)
+        if (
+            allow_coarsen
+            and self.dynamic_coarsen
+            and (int(kf_id) % self.coarsen_every_n_kfs == 0)
+        ):
+            f_dc_work = self._coarsen_far_octree(t_c2w, focal, kf_id, f_dc_work)
 
         self.sync_local_from_world()
         self._refresh_optimizer(f_dc_work)
@@ -804,8 +903,52 @@ class OctreeFeatureMap:
 
         self._xyz = torch.bmm(R_anc, self.pos_local.unsqueeze(-1)).squeeze(-1) + t_anc
         self._rotation = F.normalize(quaternion_multiply(q_table[kf_ids], self.rot_local), p=2, dim=-1, eps=1e-6)
-        self.keys = self._encode_keys(self._xyz, self.anchor_level)
-        f_dc_work = self._merge_duplicate_keys(self._features_dc.detach())
+        new_keys = self._encode_keys(self._xyz, self.anchor_level)
+
+        # Sort by descending weight first, then stable-sort by key so group representative has max weight
+        w_order = torch.argsort(self.weight_sum.squeeze(-1), descending=True)
+        k_order = torch.argsort(new_keys[w_order], stable=True)
+        order = w_order[k_order]
+        self.keys = new_keys
+        f_dc_work = self._filter_anchors(order, self._features_dc.detach())
+
+        if self.keys.shape[0] > 1 and bool((self.keys[1:] == self.keys[:-1]).any().item()):
+            uniq_keys, inv = torch.unique_consecutive(self.keys, return_inverse=True)
+            M_u = uniq_keys.shape[0]
+            is_first = torch.ones(self.keys.shape[0], dtype=torch.bool, device=self.device)
+            is_first[1:] = self.keys[1:] != self.keys[:-1]
+            rep = torch.where(is_first)[0]
+
+            w = self.weight_sum
+            W_u = torch.zeros((M_u, 1), dtype=torch.float32, device=self.device).index_add_(0, inv, w)
+            W_safe = W_u.clamp_min(1e-6)
+            feat_u = F.normalize(
+                torch.zeros((M_u, self.feat_dim), dtype=torch.float32, device=self.device).index_add_(0, inv, self.feat_16 * w),
+                p=2,
+                dim=-1,
+                eps=1e-6,
+            )
+            fdc_u = (
+                torch.zeros((M_u, 3), dtype=torch.float32, device=self.device).index_add_(
+                    0, inv, f_dc_work.squeeze(1) * w
+                )
+                / W_safe
+            ).unsqueeze(1)
+            lo_u = torch.clamp(
+                torch.zeros((M_u, 1), dtype=torch.float32, device=self.device).index_add_(0, inv, self.log_odds * w)
+                / W_safe,
+                self.min_log_odds,
+                self.max_log_odds,
+            )
+            n_obs_u = torch.zeros((M_u,), dtype=torch.int32, device=self.device).index_add_(0, inv, self.n_obs)
+
+            self._filter_anchors(rep, f_dc_work)
+            self.keys = uniq_keys
+            self.feat_16 = feat_u
+            self.log_odds = lo_u
+            self.weight_sum = torch.clamp(W_u, max=20.0)
+            self.n_obs = n_obs_u
+            f_dc_work = fdc_u
 
         self._refresh_optimizer(f_dc_work)
 

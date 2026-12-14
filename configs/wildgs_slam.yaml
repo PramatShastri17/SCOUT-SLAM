@@ -23,7 +23,7 @@ mapping:
     base_voxel_size: 0.02
     num_levels: 9
     feat_dim: 32
-    max_anchors: 600000
+    dynamic_coarsen: True
     far_depth: 80.0
     insert_thresh: 0.25
     free_space_mult: 0.5
@@ -171,7 +171,7 @@ mono_prior:
   #       dpt2_vitb_hypersim_20 (indoor) / dpt2_vitb_vkitti_80 (outdoor) [or vits / vitl, or aliases da_vitb_indoor / da_vitb_outdoor]
   #     Depth Anything 3: da3metric_large (metric, includes sky mask), da3nested_giant_large, da3_base (relative)
   #     Metric3D v2:      metric3d_vit_small, metric3d_vit_large, metric3d_vit_giant2
-  depth: 'dpt2_vitb_hypersim_20'
+  depth: 'da3metric_large'
 
   # Available options: {dinov2_reg_small_fine, dinov2_small_fine} from fit3d, and {dinov2_vits14, dinov2_vits14_reg}
   feature_extractor: 'dinov2_reg_small_fine' 
