@@ -110,14 +110,17 @@ def render_octree(
         rho=viewpoint_camera.cam_trans_delta,
     )
 
-    # Pass 2 (no_grad): 16-channel feature splatting via 6 x 3-channel precomp passes
+    # Pass 2 (no_grad): D-channel PCA feature splatting at 1/4 resolution (still ~3.5x finer than DINO
+    # patch grid H/14 x W/14, making 32-channel splatting ~8x faster than full-res 16-channel splatting).
     comp_feat = None
     if render_features:
         with torch.no_grad():
+            H_f = max(32, H // 4)
+            W_f = max(32, W // 4)
             zero_bg = torch.zeros(3, dtype=torch.float32, device=dev)
             feat_settings = GaussianRasterizationSettings(
-                image_height=H,
-                image_width=W,
+                image_height=H_f,
+                image_width=W_f,
                 tanfovx=tanfovx,
                 tanfovy=tanfovy,
                 bg=zero_bg,
@@ -149,10 +152,14 @@ def render_octree(
                 else None
             )
 
-            feat_pad = F.pad(pc.feat_16.detach(), (0, 2), mode="constant", value=0.0)
+            feat_dim = pc.feat_16.shape[1]
+            pad_c = (3 - (feat_dim % 3)) % 3
+            total_c = feat_dim + pad_c
+            feat_pad = F.pad(pc.feat_16.detach(), (0, pad_c), mode="constant", value=0.0) if pad_c > 0 else pc.feat_16.detach()
             feat_chunks = []
-            for c in range(0, 18, 3):
-                chunk_img, _, _, _, _ = feat_rasterizer(
+            feat_op = None
+            for c in range(0, total_c, 3):
+                chunk_img, _, _, chunk_op, _ = feat_rasterizer(
                     means3D=means3D_d,
                     means2D=means2D_d,
                     shs=None,
@@ -165,8 +172,13 @@ def render_octree(
                     rho=rho_d,
                 )
                 feat_chunks.append(chunk_img)
-            splat_feat_16 = torch.cat(feat_chunks, dim=0)[:16, :, :]
-            comp_feat = splat_feat_16 + (1.0 - opacity.detach()) * sky_feat
+                if feat_op is None:
+                    feat_op = chunk_op
+            splat_feat = torch.cat(feat_chunks, dim=0)[:feat_dim, :, :]
+            sky_feat_low = F.interpolate(
+                sky_feat.unsqueeze(0), size=(H_f, W_f), mode="bilinear", align_corners=False
+            ).squeeze(0)
+            comp_feat = splat_feat + (1.0 - feat_op) * sky_feat_low
 
     # Composite foreground RGB over sky shell where sky_op > 0 (bg_color is already blended by Pass 1)
     op_det = opacity.detach()

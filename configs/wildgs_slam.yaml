@@ -22,6 +22,7 @@ mapping:
   octree_params:
     base_voxel_size: 0.02
     num_levels: 9
+    feat_dim: 32
     max_anchors: 600000
     far_depth: 80.0
     insert_thresh: 0.25

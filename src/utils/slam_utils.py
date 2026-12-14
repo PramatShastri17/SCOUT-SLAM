@@ -307,18 +307,19 @@ def get_loss_octree_mapping(
         u_map, _ = uncertainty_network(viewpoint.features.to(device))
         u_proc = torch.clamp(u_map, min=0.1) + 1e-3
 
-        # Upsample observed 16D PCA features [H_f, W_f, 16] -> [16, H, W] and L2-normalize
+        # Match observed PCA features to rendered feature spatial resolution (H/4 x W/4) and L2-normalize
+        feat_pred = F.normalize(render_pkg["feat_16"].detach(), p=2, dim=0, eps=1e-6)
+        hf, wf = feat_pred.shape[-2:]
         feat_obs_chw = feat_16_obs_hwc.to(device).permute(2, 0, 1).unsqueeze(0)
         feat_obs = F.interpolate(
-            feat_obs_chw, size=(h, w), mode="bilinear", align_corners=False
+            feat_obs_chw, size=(hf, wf), mode="bilinear", align_corners=False
         ).squeeze(0)
         feat_obs = F.normalize(feat_obs, p=2, dim=0, eps=1e-6)
-        feat_pred = F.normalize(render_pkg["feat_16"].detach(), p=2, dim=0, eps=1e-6)
 
-        # 3D Feature Residual
+        # 3D Feature Residual [hf, wf]
         r_feat = torch.clamp(1.0 - (feat_pred * feat_obs).sum(dim=0), 0.0, 2.0)
 
-        # Asymmetric 3D Free-Space Violation: ReLU(map_depth - ref_depth)
+        # Asymmetric 3D Free-Space Violation: ReLU(map_depth - ref_depth) [h, w]
         ref_depth = torch.as_tensor(viewpoint.depth, dtype=torch.float32, device=device)
         if ref_depth.ndim == 3:
             ref_depth = ref_depth.squeeze(0)
@@ -341,10 +342,11 @@ def get_loss_octree_mapping(
         )
 
         free_space_mult = oct_cfg.get("free_space_mult", 0.5)
-        r_3d = (r_feat + free_space_mult * r_free).detach()
         tot_op = render_pkg["total_opacity"].squeeze(0).detach()
 
-        r_3d_small = map_utils.resample_tensor_to_shape(r_3d, u_proc.shape)
+        r_feat_small = map_utils.resample_tensor_to_shape(r_feat.detach(), u_proc.shape)
+        r_free_small = map_utils.resample_tensor_to_shape(r_free.detach(), u_proc.shape)
+        r_3d_small = r_feat_small + free_space_mult * r_free_small
         tot_op_small = map_utils.resample_tensor_to_shape(tot_op, u_proc.shape)
 
         # Pure textbook NLL, zeroed where total opacity < 0.8

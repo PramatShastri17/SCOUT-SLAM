@@ -23,7 +23,7 @@ cam:
 
 tracking:
   buffer: 650     # Must be > max keyframes + 16 (trajectory filler batch size)
-  max_mono_depth: 200.0
+  max_mono_depth: 100.0
   uncertainty_params:
     use_mapper_only_for_filler: False
     use_interpolation_for_filler: True
@@ -33,9 +33,9 @@ mapping:
   use_octree: True
   online_plotting: False # Turn off to save disk I/O and rendering time
   octree_params:
-    base_voxel_size: 0.05
-    max_anchors: 600000
-    far_depth: 200.0
+    base_voxel_size: 0.06
+    max_anchors: 800000
+    far_depth: 100.0
   Training:
     alpha: 0.8 # Increase this value to make rendering loss weighs more on rgb rather than depth
   uncertainty_params:

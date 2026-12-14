@@ -225,7 +225,7 @@ class Mapper(object):
                         (
                             max(1, viewpoint.image_height // 14),
                             max(1, viewpoint.image_width // 14),
-                            16,
+                            self.gaussians.feat_dim,
                         ),
                         dtype=torch.float32,
                         device=self.device,
@@ -1029,7 +1029,7 @@ class Mapper(object):
                         (
                             max(1, vp.image_height // 14),
                             max(1, vp.image_width // 14),
-                            16,
+                            self.gaussians.feat_dim,
                         ),
                         dtype=torch.float32,
                         device=self.device,
