@@ -85,6 +85,8 @@ class DepthVideo:
             self.dino_feats_resize = torch.zeros(buffer, n_features, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float16).share_memory_()
             self.uncertainties_inv = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             self.mapping_uncertainties_inv = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
+            init_buf = max(32, int(cfg['tracking'].get('warmup', 12)) + 8)
+            self.init_sce_residual = torch.zeros(init_buf, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             self._uncertainty_initialized = torch.zeros(buffer, dtype=torch.bool).share_memory_()
 
             self._sce_ba_call_count = 0
@@ -591,6 +593,36 @@ class DepthVideo:
                                 self.cached_sce_f = sce_f.detach().clone()
                                 self.cached_ii_filtered = ii_filtered.clone()
                                 self.cached_jj_filtered = jj_filtered.clone()
+
+                            if not self.is_initialized and self._sce_ba_call_count >= 4:
+                                # Frame-0 dynamic bootstrap: use cross-frame occlusion-gated SCE across warmup KFs
+                                # to downweight moving actors during Stage-1 BA AND seed MUNet before first Octree fusion.
+                                cross = ii_filtered != jj_filtered
+                                if cross.any():
+                                    ii_c = ii_filtered[cross]
+                                    sce_c = torch.relu(sce_f[cross] - 0.08)
+                                    val_c = geom_valid[cross].float()
+                                    u_srcs, inv_c = torch.unique(ii_c, return_inverse=True)
+                                    n_u = len(u_srcs)
+                                    S_init = torch.zeros((n_u, H_s, W_s), dtype=torch.float32, device=self.device)
+                                    V_init = torch.zeros((n_u, H_s, W_s), dtype=torch.float32, device=self.device)
+                                    S_init.index_add_(0, inv_c, sce_c * val_c)
+                                    V_init.index_add_(0, inv_c, val_c)
+                                    r_init = torch.where(
+                                        V_init > 0.5,
+                                        S_init / V_init.clamp_min(1.0),
+                                        torch.zeros_like(S_init),
+                                    )
+                                    in_buf = u_srcs < self.init_sce_residual.shape[0]
+                                    if in_buf.any():
+                                        self.init_sce_residual[u_srcs[in_buf]] = r_init[in_buf]
+                                    train_frac = self.cfg['mapping']['uncertainty_params']['train_frac_fix']
+                                    data_rate = 1.0 + map_utils.compute_bias_factor(train_frac, 0.8)
+                                    u_init = torch.clamp(torch.sqrt(2.0 * r_init + 1e-6), min=0.1)
+                                    u_init_adj = (u_init - 0.1) * data_rate + 0.1
+                                    w_init = torch.clamp(0.5 / (u_init_adj ** 2 + 1e-6), min=0.05, max=1.0)
+                                    self.mapping_uncertainties_inv[u_srcs] = w_init
+                                    self.uncertainties_inv[u_srcs] = w_init
 
                             if hasattr(self, 'tracker_net') and self.is_initialized:
                                 # Take an exact snapshot of MUNet on every BA call (zero-alloc GPU buffer copy)

@@ -1019,6 +1019,42 @@ class Mapper(object):
             if self.uncertainty_aware and len(valid_cams) > 0:
                 self.gaussians.fit_pca(torch.stack([cam.features for cam in valid_cams]))
 
+                # Frame-0 dynamic bootstrap: pre-train MUNet for 40 fast MLP steps on multi-view warmup SCE
+                # BEFORE fusing a single voxel into the Octree, so people moving from Frame 0 are excluded
+                # from the initial static map instead of polluting it as 12 opaque ghosts.
+                init_sce_buf = getattr(self.video, "init_sce_residual", None)
+                if init_sce_buf is not None:
+                    warm_feats = []
+                    warm_res = []
+                    for v_idx in self.current_window:
+                        vp = self.cameras[v_idx]
+                        if vp.features is None or v_idx >= init_sce_buf.shape[0]:
+                            continue
+                        r_kf = init_sce_buf[v_idx].to(self.device).float()
+                        f_kf = vp.features.to(self.device)
+                        r_small = map_utils.resample_tensor_to_shape(r_kf, f_kf.shape[:2])
+                        warm_feats.append(f_kf)
+                        warm_res.append(r_small)
+                    if len(warm_feats) > 0:
+                        feats_stack = torch.stack(warm_feats, dim=0)  # [N_w, Hf, Wf, 384]
+                        res_stack = torch.stack(warm_res, dim=0)      # [N_w, Hf, Wf]
+                        if float(res_stack.max().item()) > 0.05:
+                            stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
+                            reg_mult = self.config["mapping"]["uncertainty_params"]["reg_mult"]
+                            flat_all = feats_stack.reshape(-1, feats_stack.shape[-1])
+                            n_reg = min(max(32, flat_all.shape[0] // (stride ** 4)), flat_all.shape[0])
+                            for _ in range(40):
+                                self.uncer_optimizer.zero_grad(set_to_none=True)
+                                u_w, _ = self.uncer_network(feats_stack)
+                                u_w = torch.clamp(u_w, min=0.1) + 1e-3
+                                loss_w = (res_stack / (u_w ** 2) + torch.log(u_w)).mean()
+                                perm = torch.randperm(flat_all.shape[0], device=self.device)[:n_reg]
+                                sf = flat_all[perm].unsqueeze(0)
+                                su, _ = self.uncer_network(sf)
+                                loss_w = loss_w + reg_mult * map_utils.compute_dino_regularization_loss(su, sf)
+                                loss_w.backward()
+                                self._step_uncer_optimizer()
+
             for video_idx in self.current_window:
                 vp = self.cameras[video_idx]
                 w_static = self._compute_static_weight(video_idx, vp)
@@ -1035,7 +1071,9 @@ class Mapper(object):
                         device=self.device,
                     )
                 c2w = self._viewpoint_c2w(vp)
-                self.gaussians.fuse_keyframe(vp, video_idx, c2w, w_static, feat_16)
+                self.gaussians.fuse_keyframe(
+                    vp, video_idx, c2w, w_static, feat_16, allow_coarsen=False
+                )
 
             self._rebuild_keyframe_optimizers(self.current_window)
             self.map_opt_octree(

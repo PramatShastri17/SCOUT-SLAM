@@ -75,7 +75,7 @@ class OctreeFeatureMap:
         self.far_depth = float(oct_cfg.get("far_depth", 80.0))
         self.insert_thresh = float(oct_cfg.get("insert_thresh", 0.25))
         self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 1.20))
-        self.free_log_odds = float(oct_cfg.get("free_log_odds", 0.65))
+        self.free_log_odds = float(oct_cfg.get("free_log_odds", 1.50))
         self.evict_log_odds = float(oct_cfg.get("evict_log_odds", -1.5))
         self.min_log_odds = float(oct_cfg.get("min_log_odds", -2.0))
         self.max_log_odds = float(oct_cfg.get("max_log_odds", 4.0))
@@ -683,7 +683,8 @@ class OctreeFeatureMap:
                         lo_work = self.log_odds.detach().clone()
                         lo_work[c_idx] = new_lo
                         self.log_odds = lo_work
-                        self.n_obs[c_idx] = torch.clamp(self.n_obs[c_idx] - 1, min=0)
+                        # Clear static_keep protection on DINO-verified carved ghosts so clamp_params doesn't hold them opaque
+                        self.n_obs[c_idx] = 0
                         evict = self.log_odds.squeeze(-1) < self.evict_log_odds
                         if evict.any():
                             f_dc_work = self._filter_anchors(~evict, f_dc_work)
