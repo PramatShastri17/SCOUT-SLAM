@@ -966,6 +966,155 @@ class Mapper(object):
         )
 
 
+    def _pretrain_munet_all_pairs_warmup(
+        self, kf_indices, feats_stack: torch.Tensor
+    ) -> None:
+        """
+        Pre-train MUNet across all (i, j) pairs of warmup keyframes using centered 32D DINO
+        cross-projection mismatch (ignoring occluded target views, zero free-space heuristics)
+        before fusing a single voxel into the Octree.
+        """
+        n_w = len(kf_indices)
+        if n_w < 3 or not self.uncertainty_aware:
+            return
+
+        with torch.no_grad():
+            hf, wf, _ = feats_stack.shape[1:]
+            p_cnt = hf * wf
+            vp0 = self.cameras[kf_indices[0]]
+            h_img, w_img = int(vp0.image_height), int(vp0.image_width)
+            fx, fy, cx, cy = float(vp0.fx), float(vp0.fy), float(vp0.cx), float(vp0.cy)
+
+            feat_pca = self.gaussians.project_features(feats_stack)  # [N_w, Hf, Wf, D]
+            feat_chw = feat_pca.permute(0, 3, 1, 2).contiguous()
+
+            ys = torch.clamp(
+                (torch.arange(hf, device=self.device, dtype=torch.float32) + 0.5)
+                * (float(h_img) / float(hf))
+                - 0.5,
+                0.0,
+                float(h_img - 1),
+            )
+            xs = torch.clamp(
+                (torch.arange(wf, device=self.device, dtype=torch.float32) + 0.5)
+                * (float(w_img) / float(wf))
+                - 0.5,
+                0.0,
+                float(w_img - 1),
+            )
+            yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+
+            depths_list, c2w_list = [], []
+            for k in kf_indices:
+                d_k = torch.as_tensor(
+                    self.cameras[k].depth, dtype=torch.float32, device=self.device
+                )
+                if d_k.ndim == 3:
+                    d_k = d_k.squeeze(0)
+                if d_k.shape != (h_img, w_img):
+                    d_k = F.interpolate(
+                        d_k.unsqueeze(0).unsqueeze(0), size=(h_img, w_img), mode="nearest"
+                    ).squeeze(0).squeeze(0)
+                depths_list.append(d_k)
+                c2w_list.append(self._viewpoint_c2w(self.cameras[k]))
+
+            depths_full = torch.stack(depths_list, dim=0)
+            c2w_stack = torch.stack(c2w_list, dim=0)
+            w2c_stack = torch.linalg.inv(c2w_stack)
+
+            d_patch = depths_full[:, yy.round().long(), xx.round().long()]
+            d_valid = torch.where(d_patch > 0.1, d_patch, torch.full_like(d_patch, 1e6))
+            d_min_patch = -F.max_pool2d(
+                -d_valid.unsqueeze(1), kernel_size=3, stride=1, padding=1
+            ).squeeze(1)
+
+            x_cam = torch.stack(
+                [
+                    (xx.unsqueeze(0) - cx) / fx * d_patch,
+                    (yy.unsqueeze(0) - cy) / fy * d_patch,
+                    d_patch,
+                ],
+                dim=-1,
+            ).reshape(n_w, p_cnt, 3)
+            x_world = torch.bmm(
+                x_cam, c2w_stack[:, :3, :3].transpose(1, 2)
+            ) + c2w_stack[:, :3, 3].unsqueeze(1)
+
+            r_j = w2c_stack[:, :3, :3]
+            t_j = w2c_stack[:, :3, 3]
+            x_ij = torch.einsum("ipd,jkd->ijpk", x_world, r_j) + t_j[None, :, None, :]
+            z_ij = x_ij[..., 2]
+            u_ij = (x_ij[..., 0] / z_ij.clamp_min(1e-4)) * fx + cx
+            v_ij = (x_ij[..., 1] / z_ij.clamp_min(1e-4)) * fy + cy
+
+            gx = 2.0 * ((u_ij + 0.5) / float(w_img)) - 1.0
+            gy = 2.0 * ((v_ij + 0.5) / float(h_img)) - 1.0
+            grid_ji = torch.stack([gx, gy], dim=-1).permute(1, 0, 2, 3).contiguous()
+
+            feat_tgt = F.grid_sample(
+                feat_chw, grid_ji, mode="bilinear", padding_mode="zeros", align_corners=False
+            )
+            feat_tgt = F.normalize(feat_tgt.permute(2, 0, 3, 1), p=2, dim=-1, eps=1e-6)
+            dmin_tgt = (
+                F.grid_sample(
+                    d_min_patch.unsqueeze(1),
+                    grid_ji,
+                    mode="nearest",
+                    padding_mode="border",
+                    align_corners=False,
+                )
+                .squeeze(1)
+                .permute(1, 0, 2)
+            )
+
+            not_self = ~torch.eye(n_w, dtype=torch.bool, device=self.device).unsqueeze(-1)
+            d_src = d_patch.reshape(n_w, 1, p_cnt)
+            in_bounds = (
+                (d_src > 0.1)
+                & (z_ij > 0.1)
+                & (u_ij >= 4.0)
+                & (u_ij <= float(w_img - 5))
+                & (v_ij >= 4.0)
+                & (v_ij <= float(h_img - 5))
+            )
+            not_occluded = (dmin_tgt >= 1e5) | (z_ij <= 1.18 * dmin_tgt)
+            valid_ij = not_self & in_bounds & not_occluded
+
+            feat_src = feat_pca.reshape(n_w, 1, p_cnt, -1)
+            d_feat = torch.clamp(1.0 - (feat_src * feat_tgt).sum(dim=-1), 0.0, 2.0)
+            err_masked = torch.where(valid_ij, d_feat, torch.full_like(d_feat, -1.0))
+            sorted_err, _ = torch.sort(err_masked, dim=1, descending=True)
+            n_unocc = valid_ij.sum(dim=1)
+            k_top = torch.clamp((n_unocc + 2) // 3, min=2, max=4)
+            ranks = torch.arange(n_w, device=self.device).view(1, n_w, 1)
+            use_rank = (ranks < k_top.unsqueeze(1)) & (sorted_err >= 0.0)
+            top_mean = torch.where(
+                use_rank, sorted_err, torch.zeros_like(sorted_err)
+            ).sum(dim=1) / use_rank.sum(dim=1).clamp_min(1).float()
+            top_mean = torch.where(n_unocc >= 2, top_mean, torch.zeros_like(top_mean))
+            r_warm = (
+                torch.clamp(6.5 * torch.relu(top_mean - 0.18), 0.0, 5.0)
+                .reshape(n_w, hf, wf)
+                .detach()
+            )
+
+        stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
+        reg_mult = self.config["mapping"]["uncertainty_params"]["reg_mult"]
+        flat_all = feats_stack.reshape(-1, feats_stack.shape[-1])
+        n_reg = min(max(64, flat_all.shape[0] // (stride ** 4)), flat_all.shape[0])
+
+        for _ in range(80):
+            self.uncer_optimizer.zero_grad(set_to_none=True)
+            u_w, _ = self.uncer_network(feats_stack)
+            u_w = torch.clamp(u_w, min=0.1) + 1e-3
+            loss_w = (r_warm / (u_w ** 2) + torch.log(u_w)).mean()
+            perm = torch.randperm(flat_all.shape[0], device=self.device)[:n_reg]
+            sf = flat_all[perm].unsqueeze(0)
+            su, _ = self.uncer_network(sf)
+            loss_w = loss_w + reg_mult * map_utils.compute_dino_regularization_loss(su, sf)
+            loss_w.backward()
+            self._step_uncer_optimizer()
+
     def initialize_mapper(self, cur_video_idx):
         self.printer.print("Resetting the mapper", FontColor.MAPPER)
 
@@ -1011,21 +1160,20 @@ class Mapper(object):
                 )
 
         if self.use_octree:
-            valid_cams = [
-                self.cameras[idx]
-                for idx in self.current_window
-                if self.cameras[idx].features is not None
+            valid_kf_indices = [
+                idx for idx in self.current_window if self.cameras[idx].features is not None
             ]
-            if self.uncertainty_aware and len(valid_cams) > 0:
-                self.gaussians.fit_pca(torch.stack([cam.features for cam in valid_cams]))
+            if self.uncertainty_aware and len(valid_kf_indices) > 0:
+                feats_stack = torch.stack(
+                    [self.cameras[idx].features.to(self.device) for idx in valid_kf_indices],
+                    dim=0,
+                )
+                self.gaussians.fit_pca(feats_stack)
+                self._pretrain_munet_all_pairs_warmup(valid_kf_indices, feats_stack)
 
-            # Fuse warmup KFs at opacity=0.5 (init_mode=True) so multi-view photometric consensus
-            # cleanly separates consistent static walls (opacity->0.95) from Frame-0 moving actors (opacity->0).
             for video_idx in self.current_window:
                 vp = self.cameras[video_idx]
-                w_static = torch.ones(
-                    (vp.image_height, vp.image_width), dtype=torch.float32, device=self.device
-                )
+                w_static = self._compute_static_weight(video_idx, vp)
                 if self.uncertainty_aware and vp.features is not None:
                     feat_16 = self.gaussians.project_features(vp.features)
                 else:
@@ -1040,22 +1188,16 @@ class Mapper(object):
                     )
                 c2w = self._viewpoint_c2w(vp)
                 self.gaussians.fuse_keyframe(
-                    vp, video_idx, c2w, w_static, feat_16, allow_coarsen=False, init_mode=True
+                    vp,
+                    video_idx,
+                    c2w,
+                    w_static,
+                    feat_16,
+                    allow_coarsen=False,
+                    init_mode=not self._munet_trained,
                 )
 
             self._rebuild_keyframe_optimizers(self.current_window)
-            # Phase 1: Pure multi-view photometric + depth consensus (no MUNet yet) crushes Frame-0
-            # moving-person ghosts down to near-zero opacity, then prunes them so the static background wins.
-            self.map_opt_octree(
-                self.current_window,
-                iters=120,
-                initialization=True,
-                train_munet=False,
-            )
-            self.gaussians.prune_low_opacity(min_logit=-1.2)
-
-            # Phase 2: Now that moving ghosts are cleared and static walls shine through, train MUNet
-            # cleanly on 3D DINO feature residuals across all warmup keyframes.
             self.map_opt_octree(
                 self.current_window,
                 iters=self.octree_init_iters,

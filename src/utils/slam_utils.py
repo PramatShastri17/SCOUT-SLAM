@@ -316,7 +316,8 @@ def get_loss_octree_mapping(
         ).squeeze(0)
         feat_obs = F.normalize(feat_obs, p=2, dim=0, eps=1e-6)
 
-        # 3D DINO Feature Residual [hf, wf] (pure semantic residual, no free-space heuristic)
+        # 3D centered-PCA DINO Feature Residual + Median-Filtered SSIM Residual calibrated to [0.0, 5.0]
+        # (matching w = 0.5 / u^2 so dynamic objects reach u >= 3.0 -> w = 0.0 and appear red in [0, 5] GUI)
         r_feat = torch.clamp(1.0 - (feat_pred * feat_obs).sum(dim=0), 0.0, 2.0)
 
         # Never blame a newly revealed static background pixel if a stale foreground ghost sits in front of it:
@@ -335,13 +336,37 @@ def get_loss_octree_mapping(
         tot_op = render_pkg["total_opacity"].squeeze(0).detach()
 
         r_feat_small = map_utils.resample_tensor_to_shape(r_feat.detach(), u_proc.shape)
+        r_feat_scaled = torch.clamp(6.5 * torch.relu(r_feat_small - 0.15), 0.0, 5.0)
+
+        train_frac_u = uncer_cfg.get("train_frac_fix", 0.3)
+        ssim_w = 100.0 + 900.0 * map_utils.compute_bias_factor(train_frac_u, 0.8)
+        lum, con, stru = map_utils.compute_ssim_components(
+            gt_img,
+            rendered_img.detach(),
+            window_size=uncer_cfg.get("ssim_window_size", 7),
+        )
+        ssim_err = torch.clamp(
+            tot_op * ssim_w * (1.0 - lum) * (1.0 - stru) * (1.0 - con),
+            min=0.0,
+            max=5.0,
+        )
+        small_ssim = map_utils.resample_tensor_to_shape(ssim_err.detach(), u_proc.shape)
+        med_filter = map_utils.MedianPool2d(
+            kernel_size=uncer_cfg.get("ssim_median_filter_size", 5),
+            stride=1,
+            padding=0,
+            same=True,
+        )
+        filtered_ssim = med_filter(small_ssim.unsqueeze(0).unsqueeze(0)).squeeze(0).squeeze(0)
+
+        r_target = torch.maximum(r_feat_scaled, filtered_ssim).detach()
         tot_op_small = map_utils.resample_tensor_to_shape(tot_op, u_proc.shape)
         stale_small = (
             map_utils.resample_tensor_to_shape(stale_ghost_in_front.float(), u_proc.shape) > 0.25
         )
 
-        # Pure textbook NLL on 3D DINO feature residual, masked on unmapped or stale-ghost pixels
-        uncer_loss = r_feat_small / (u_proc ** 2) + torch.log(u_proc)
+        # Pure textbook NLL on [0, 5.0] 3D feature + SSIM residual, masked on unmapped or stale-ghost pixels
+        uncer_loss = r_target / (u_proc ** 2) + torch.log(u_proc)
         uncer_loss = torch.where(
             (tot_op_small < 0.7) | stale_small, torch.zeros_like(uncer_loss), uncer_loss
         )

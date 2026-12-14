@@ -600,7 +600,7 @@ class DepthVideo:
                                 cross = ii_filtered != jj_filtered
                                 if cross.any():
                                     ii_c = ii_filtered[cross]
-                                    sce_c = torch.relu(sce_f[cross] - 0.08)
+                                    sce_c = torch.clamp(6.0 * torch.relu(sce_f[cross] - 0.12), 0.0, 5.0)
                                     val_c = geom_valid[cross].float()
                                     u_srcs, inv_c = torch.unique(ii_c, return_inverse=True)
                                     n_u = len(u_srcs)
@@ -638,7 +638,7 @@ class DepthVideo:
                                 if len(unique_srcs) > 0:
                                     n_unique = len(unique_srcs)
                                     valid_f = geom_valid.float()
-                                    sce_clean = torch.relu(sce_f - 0.08)
+                                    sce_clean = torch.clamp(6.0 * torch.relu(sce_f - 0.12), 0.0, 5.0)
                                     S_sum = torch.zeros((n_unique, H_s, W_s), dtype=torch.float32, device=self.device)
                                     V_cnt = torch.zeros((n_unique, H_s, W_s), dtype=torch.float32, device=self.device)
                                     S_sum.index_add_(0, inv_idx, sce_clean * valid_f)

@@ -89,6 +89,7 @@ class OctreeFeatureMap:
         self.sky_H = 180
         self.sky_W = 360
 
+        self.pca_mean: Optional[torch.Tensor] = None
         self.pca_proj: Optional[torch.Tensor] = None
         self.optimizer: Optional[torch.optim.Optimizer] = None
         self.kf_c2w: Dict[int, torch.Tensor] = {}
@@ -117,6 +118,7 @@ class OctreeFeatureMap:
         self.sky_rgb = torch.zeros((3, self.sky_H, self.sky_W), dtype=torch.float32, device=self.device)
         self.sky_weight = torch.zeros((1, self.sky_H, self.sky_W), dtype=torch.float32, device=self.device)
 
+        self.pca_mean = None
         self.pca_proj = None
         self.optimizer = None
         self.kf_c2w = {}
@@ -253,7 +255,7 @@ class OctreeFeatureMap:
             quaternion_multiply(q_w2c, self.get_rotation.detach()), p=2, dim=-1, eps=1e-6
         )
 
-    # ── Frozen 384 -> feat_dim Orthonormal PCA ──
+    # ── Frozen Mean-Centered 384 -> feat_dim Orthonormal PCA ──
 
     @torch.no_grad()
     def fit_pca(self, dino_feats: torch.Tensor) -> None:
@@ -267,16 +269,20 @@ class OctreeFeatureMap:
         if samples.shape[0] > 20000:
             perm = torch.randperm(samples.shape[0], device=self.device)[:20000]
             samples = samples[perm]
-        if samples.shape[0] < d:
+        self.pca_mean = samples.mean(dim=0, keepdim=True).detach().contiguous()
+        centered = samples - self.pca_mean
+        if centered.shape[0] < d:
             q_mat, _ = torch.linalg.qr(torch.randn(in_dim, d, device=self.device, dtype=torch.float32))
             self.pca_proj = q_mat[:, :d].contiguous()
             return
-        _, _, V = torch.pca_lowrank(samples.float(), q=d, center=False)
+        _, _, V = torch.pca_lowrank(centered.float(), q=d, center=False)
         self.pca_proj = V[:, :d].detach().contiguous().to(self.device)
 
     @torch.no_grad()
     def project_features(self, dino_feat: torch.Tensor) -> torch.Tensor:
-        x = dino_feat.to(device=self.device, dtype=torch.float32)
+        x = F.normalize(dino_feat.to(device=self.device, dtype=torch.float32), p=2, dim=-1, eps=1e-6)
+        if self.pca_mean is not None:
+            x = x - self.pca_mean
         d = self.feat_dim
         if self.pca_proj is None:
             q_mat, _ = torch.linalg.qr(torch.randn(x.shape[-1], d, device=self.device, dtype=torch.float32))
