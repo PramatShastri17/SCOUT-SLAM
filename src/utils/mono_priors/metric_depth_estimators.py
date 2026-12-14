@@ -284,11 +284,6 @@ def _predict_dpt2_depth(
         focal_scale = 1.0
 
     pred_depth = raw_up * focal_scale
-    if dataset == "vkitti":
-        # Zero saturated sky pixels near sigmoid ceiling so they route cleanly to the S^2 Sky Shell
-        sky_ceil = 0.97 * float(model.max_depth)
-        pred_depth = torch.where(raw_up >= sky_ceil, torch.zeros_like(pred_depth), pred_depth)
-
     return torch.clamp(pred_depth, 0.0, 300.0)
 
 
@@ -328,18 +323,6 @@ def _predict_da3_depth(
         mode="bilinear",
         align_corners=False,
     ).squeeze(0).squeeze(0)
-
-    # Zero sky pixels after upsampling so sky routes to the S^2 Sky Shell and is masked out of BA depth prior
-    sky = getattr(prediction, "sky", None)
-    if sky is not None:
-        sky_t = torch.as_tensor(sky[0], dtype=torch.float32, device=device)
-        sky_up = F.interpolate(
-            sky_t[None, None, :, :],
-            size=(h, w),
-            mode="bilinear",
-            align_corners=False,
-        ).squeeze(0).squeeze(0)
-        pred_depth = torch.where(sky_up >= 0.5, torch.zeros_like(pred_depth), pred_depth)
 
     return torch.clamp(pred_depth, 0.0, 300.0)
 

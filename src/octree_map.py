@@ -210,9 +210,9 @@ class OctreeFeatureMap:
         if self._xyz.shape[0] == 0:
             return
         self.log_odds.data.clamp_(self.min_log_odds, self.max_log_odds)
-        confirmed = self.n_obs >= 2
-        if confirmed.any():
-            self.log_odds.data[confirmed] = torch.clamp(self.log_odds.data[confirmed], min=0.8)
+        static_keep = self.n_obs >= 1
+        if static_keep.any():
+            self.log_odds.data[static_keep] = torch.clamp(self.log_odds.data[static_keep], min=0.6)
         delta_v = self.base_voxel_size * torch.pow(2.0, self.anchor_level.float()).unsqueeze(-1)
         min_mult = 0.30 if refine_mode else 0.45
         min_s = torch.log(torch.clamp(min_mult * delta_v, min=1e-5))
@@ -452,16 +452,18 @@ class OctreeFeatureMap:
                     d_min_v = d_obs_min[uv_v, uv_u]
                     d_raw_v = depth[uv_v, uv_u]
                     w_obs = w_map[uv_v, uv_u]
-                    # Margin >= max(0.35m, 20% of depth) and z_vis < 15m carves near/mid actor ghosts
-                    # without letting outdoor far-field monocular depth jitter erase distant buildings
+                    # DINO-verified free-space carving: NEVER delete a static surface whose DINO feature
+                    # matches the new view (even under monocular depth jitter). Only carve genuine near/mid
+                    # dynamic actor ghosts whose 16D DINO feature disagrees (cos_sim < 0.50) with the background.
+                    obs_feat_v = feat_16_chw[:, uv_v, uv_u].transpose(0, 1)
+                    feat_cos = (self.feat_16[vis_idx] * obs_feat_v).sum(dim=-1)
                     margin = torch.clamp(0.20 * d_min_v, min=0.35)
                     carve = (
                         (z_vis < 15.0)
                         & (w_obs > 0.75)
-                        & (
-                            ((d_min_v < 1e5) & (z_vis < d_min_v - margin))
-                            | (d_raw_v > self.far_depth)
-                        )
+                        & (feat_cos < 0.50)
+                        & (d_min_v < 1e5)
+                        & (z_vis < d_min_v - margin)
                     )
                     if carve.any():
                         c_idx = vis_idx[carve]
