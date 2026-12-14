@@ -26,10 +26,9 @@ mapping:
     dynamic_coarsen: True
     far_depth: 80.0
     insert_thresh: 0.25
-    free_space_mult: 0.5
     pixel_stride: 1
     rgb_lr: 0.005
-    octree_init_iters: 50
+    octree_init_iters: 120
     octree_mapping_iters: 30
     octree_final_iters: 20000
   Training:

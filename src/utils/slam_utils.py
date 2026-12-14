@@ -316,43 +316,34 @@ def get_loss_octree_mapping(
         ).squeeze(0)
         feat_obs = F.normalize(feat_obs, p=2, dim=0, eps=1e-6)
 
-        # 3D Feature Residual [hf, wf]
+        # 3D DINO Feature Residual [hf, wf] (pure semantic residual, no free-space heuristic)
         r_feat = torch.clamp(1.0 - (feat_pred * feat_obs).sum(dim=0), 0.0, 2.0)
 
-        # Asymmetric 3D Free-Space Violation: ReLU(map_depth - ref_depth) [h, w]
+        # Never blame a newly revealed static background pixel if a stale foreground ghost sits in front of it:
+        # mask out pixels where map_depth < 0.80 * ref_depth (stale map ghost blocking newly exposed wall)
         ref_depth = torch.as_tensor(viewpoint.depth, dtype=torch.float32, device=device)
         if ref_depth.ndim == 3:
             ref_depth = ref_depth.squeeze(0)
         map_depth = render_pkg["depth"].squeeze(0).detach()
-        map_op = render_pkg["opacity"].squeeze(0).detach()
         if ref_depth.shape != map_depth.shape:
             ref_depth = map_utils.resample_tensor_to_shape(
                 ref_depth, map_depth.shape, "bilinear"
             )
-
-        far_d = oct_cfg.get("far_depth", 80.0)
-        valid_d = (ref_depth > 0.05) & (ref_depth <= far_d) & (map_depth > 0.05)
-        rel_intrusion = torch.relu(
-            (map_depth - ref_depth) / torch.clamp(map_depth, min=1.0) - 0.05
+        stale_ghost_in_front = (
+            (map_depth > 0.1) & (ref_depth > 0.1) & (map_depth < 0.80 * ref_depth)
         )
-        r_free = torch.where(
-            valid_d,
-            map_op * torch.clamp(4.0 * rel_intrusion, 0.0, 2.0),
-            torch.zeros_like(map_depth),
-        )
-
-        free_space_mult = oct_cfg.get("free_space_mult", 0.5)
         tot_op = render_pkg["total_opacity"].squeeze(0).detach()
 
         r_feat_small = map_utils.resample_tensor_to_shape(r_feat.detach(), u_proc.shape)
-        r_free_small = map_utils.resample_tensor_to_shape(r_free.detach(), u_proc.shape)
-        r_3d_small = r_feat_small + free_space_mult * r_free_small
         tot_op_small = map_utils.resample_tensor_to_shape(tot_op, u_proc.shape)
+        stale_small = (
+            map_utils.resample_tensor_to_shape(stale_ghost_in_front.float(), u_proc.shape) > 0.25
+        )
 
-        # Pure textbook NLL, zeroed where total opacity < 0.8
-        uncer_loss = r_3d_small / (u_proc ** 2) + torch.log(u_proc)
+        # Pure textbook NLL on 3D DINO feature residual, masked on unmapped or stale-ghost pixels
+        uncer_loss = r_feat_small / (u_proc ** 2) + torch.log(u_proc)
         uncer_loss = torch.where(
-            tot_op_small < 0.8, torch.zeros_like(uncer_loss), uncer_loss
+            (tot_op_small < 0.7) | stale_small, torch.zeros_like(uncer_loss), uncer_loss
         )
         total_loss = uncer_loss.mean()
 
@@ -408,7 +399,10 @@ def get_loss_octree_mapping(
         if weights is not None:
             l1_depth = weights * l1_depth
 
-        alpha = max(float(config["Training"].get("alpha", 0.85)), 0.80)
+        if initialization and freeze_uncertainty:
+            alpha = 0.50
+        else:
+            alpha = max(float(config["Training"].get("alpha", 0.85)), 0.80)
         polish_term = (
             alpha * rgb_loss.mean() + (1.0 - alpha) * l1_depth.mean()
             if config.get("use_metric_depth", True)

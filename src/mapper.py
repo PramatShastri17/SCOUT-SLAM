@@ -1019,45 +1019,13 @@ class Mapper(object):
             if self.uncertainty_aware and len(valid_cams) > 0:
                 self.gaussians.fit_pca(torch.stack([cam.features for cam in valid_cams]))
 
-                # Frame-0 dynamic bootstrap: pre-train MUNet for 40 fast MLP steps on multi-view warmup SCE
-                # BEFORE fusing a single voxel into the Octree, so people moving from Frame 0 are excluded
-                # from the initial static map instead of polluting it as 12 opaque ghosts.
-                init_sce_buf = getattr(self.video, "init_sce_residual", None)
-                if init_sce_buf is not None:
-                    warm_feats = []
-                    warm_res = []
-                    for v_idx in self.current_window:
-                        vp = self.cameras[v_idx]
-                        if vp.features is None or v_idx >= init_sce_buf.shape[0]:
-                            continue
-                        r_kf = init_sce_buf[v_idx].to(self.device).float()
-                        f_kf = vp.features.to(self.device)
-                        r_small = map_utils.resample_tensor_to_shape(r_kf, f_kf.shape[:2])
-                        warm_feats.append(f_kf)
-                        warm_res.append(r_small)
-                    if len(warm_feats) > 0:
-                        feats_stack = torch.stack(warm_feats, dim=0)  # [N_w, Hf, Wf, 384]
-                        res_stack = torch.stack(warm_res, dim=0)      # [N_w, Hf, Wf]
-                        if float(res_stack.max().item()) > 0.05:
-                            stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
-                            reg_mult = self.config["mapping"]["uncertainty_params"]["reg_mult"]
-                            flat_all = feats_stack.reshape(-1, feats_stack.shape[-1])
-                            n_reg = min(max(32, flat_all.shape[0] // (stride ** 4)), flat_all.shape[0])
-                            for _ in range(40):
-                                self.uncer_optimizer.zero_grad(set_to_none=True)
-                                u_w, _ = self.uncer_network(feats_stack)
-                                u_w = torch.clamp(u_w, min=0.1) + 1e-3
-                                loss_w = (res_stack / (u_w ** 2) + torch.log(u_w)).mean()
-                                perm = torch.randperm(flat_all.shape[0], device=self.device)[:n_reg]
-                                sf = flat_all[perm].unsqueeze(0)
-                                su, _ = self.uncer_network(sf)
-                                loss_w = loss_w + reg_mult * map_utils.compute_dino_regularization_loss(su, sf)
-                                loss_w.backward()
-                                self._step_uncer_optimizer()
-
+            # Fuse warmup KFs at opacity=0.5 (init_mode=True) so multi-view photometric consensus
+            # cleanly separates consistent static walls (opacity->0.95) from Frame-0 moving actors (opacity->0).
             for video_idx in self.current_window:
                 vp = self.cameras[video_idx]
-                w_static = self._compute_static_weight(video_idx, vp)
+                w_static = torch.ones(
+                    (vp.image_height, vp.image_width), dtype=torch.float32, device=self.device
+                )
                 if self.uncertainty_aware and vp.features is not None:
                     feat_16 = self.gaussians.project_features(vp.features)
                 else:
@@ -1072,27 +1040,29 @@ class Mapper(object):
                     )
                 c2w = self._viewpoint_c2w(vp)
                 self.gaussians.fuse_keyframe(
-                    vp, video_idx, c2w, w_static, feat_16, allow_coarsen=False
+                    vp, video_idx, c2w, w_static, feat_16, allow_coarsen=False, init_mode=True
                 )
 
             self._rebuild_keyframe_optimizers(self.current_window)
+            # Phase 1: Pure multi-view photometric + depth consensus (no MUNet yet) crushes Frame-0
+            # moving-person ghosts down to near-zero opacity, then prunes them so the static background wins.
+            self.map_opt_octree(
+                self.current_window,
+                iters=120,
+                initialization=True,
+                train_munet=False,
+            )
+            self.gaussians.prune_low_opacity(min_logit=-1.2)
+
+            # Phase 2: Now that moving ghosts are cleared and static walls shine through, train MUNet
+            # cleanly on 3D DINO feature residuals across all warmup keyframes.
             self.map_opt_octree(
                 self.current_window,
                 iters=self.octree_init_iters,
                 initialization=True,
+                train_munet=True,
             )
-            # Backfill any static surfaces in warmup keyframes using the newly trained MUNet
-            if self.uncertainty_aware and self._munet_trained:
-                for video_idx in self.current_window:
-                    vp = self.cameras[video_idx]
-                    if vp.features is None:
-                        continue
-                    w_static = self._compute_static_weight(video_idx, vp)
-                    feat_16 = self.gaussians.project_features(vp.features)
-                    c2w = self._viewpoint_c2w(vp)
-                    self.gaussians.fuse_keyframe(
-                        vp, video_idx, c2w, w_static, feat_16, allow_coarsen=False
-                    )
+            self.gaussians.prune_low_opacity(min_logit=-2.0)
             self.current_window = self.current_window[-self.window_size :]
             self._update_occ_aware_visibility(self.current_window)
             self.printer.print("Initialized octree map", FontColor.MAPPER)
@@ -1356,6 +1326,7 @@ class Mapper(object):
         initialization: bool = False,
         uniform_all: bool = False,
         final_refine: bool = False,
+        train_munet: bool = True,
     ):
         viewpoint_stack, viewpoint_kf_idx_stack = [], []
         for kf_idx, viewpoint in self.cameras.items():
@@ -1426,35 +1397,40 @@ class Mapper(object):
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
             if self.keyframe_optimizers is not None and not initialization:
                 self.keyframe_optimizers.zero_grad(set_to_none=True)
-            if self.uncertainty_aware and not final_refine:
+            if self.uncertainty_aware and train_munet and not final_refine:
                 self.uncer_optimizer.zero_grad(set_to_none=True)
 
             cam_idx = int(np.random.choice(n_total, p=prob))
             viewpoint = viewpoint_stack[cam_idx]
             kf_idx = viewpoint_kf_idx_stack[cam_idx]
 
-            need_feat_render = self.uncertainty_aware and not final_refine
+            need_feat_render = self.uncertainty_aware and train_munet and not final_refine
             render_pkg = self._render(viewpoint, render_features=need_feat_render)
             if need_feat_render and viewpoint.features is not None:
                 feat_16 = self.gaussians.project_features(viewpoint.features)
             else:
                 feat_16 = None
 
+            use_uncer_net = (
+                self.uncer_network
+                if (self.uncertainty_aware and (train_munet or final_refine))
+                else None
+            )
             _, loss_mapping = get_loss_octree_mapping(
                 self.config["mapping"],
                 render_pkg,
                 viewpoint,
                 feat_16,
-                self.uncer_network if self.uncertainty_aware else None,
+                use_uncer_net,
                 initialization=initialization,
                 polish_rgb=True,
-                freeze_uncertainty=final_refine,
+                freeze_uncertainty=(final_refine or not train_munet),
                 cached_weights=cached_weights_map.get(kf_idx) if final_refine else None,
                 cached_ref_depth=self.depth_dict.get(kf_idx) if final_refine else None,
             )
 
             # DINO variance regularization every 5th iter (online mapping only; MUNet is frozen in final_refine)
-            if self.uncertainty_aware and (not final_refine) and (cur_iter % 5 == 0):
+            if self.uncertainty_aware and train_munet and (not final_refine) and (cur_iter % 5 == 0):
                 stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
                 reg_mult = self.config["mapping"]["uncertainty_params"]["reg_mult"]
                 reg_feats = [
@@ -1494,7 +1470,7 @@ class Mapper(object):
                     if self.keyframe_optimizers is not None and not initialization:
                         self.keyframe_optimizers.step()
                         self.keyframe_optimizers.zero_grad(set_to_none=True)
-                    if not final_refine:
+                    if not final_refine and train_munet:
                         self._step_uncer_optimizer()
 
             self.frame_count_log[kf_idx] = self.frame_count_log.get(kf_idx, 0) + 1
@@ -1503,6 +1479,8 @@ class Mapper(object):
 
         del cached_weights_map
         del xyz_anchor
+        if not initialization and not final_refine:
+            self.gaussians.prune_low_opacity(min_logit=-2.2)
         self.gaussians.sync_local_from_world()
 
         if (

@@ -74,17 +74,15 @@ class OctreeFeatureMap:
         self.coarsen_min_siblings = max(2, int(oct_cfg.get("coarsen_min_siblings", 3)))
         self.far_depth = float(oct_cfg.get("far_depth", 80.0))
         self.insert_thresh = float(oct_cfg.get("insert_thresh", 0.25))
-        self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 1.20))
-        self.free_log_odds = float(oct_cfg.get("free_log_odds", 1.50))
-        self.evict_log_odds = float(oct_cfg.get("evict_log_odds", -1.5))
-        self.min_log_odds = float(oct_cfg.get("min_log_odds", -2.0))
+        self.hit_log_odds = float(oct_cfg.get("hit_log_odds", 0.80))
+        self.min_log_odds = float(oct_cfg.get("min_log_odds", -4.0))
         self.max_log_odds = float(oct_cfg.get("max_log_odds", 4.0))
         self.pixel_stride = max(1, int(oct_cfg.get("pixel_stride", 1)))
         self.rgb_lr = float(oct_cfg.get("rgb_lr", 0.005))
         self.xyz_lr = float(oct_cfg.get("xyz_lr", 0.00015))
         self.scale_lr = float(oct_cfg.get("scale_lr", 0.0015))
         self.rot_lr = float(oct_cfg.get("rot_lr", 0.001))
-        self.opacity_lr = float(oct_cfg.get("opacity_lr", 0.01))
+        self.opacity_lr = float(oct_cfg.get("opacity_lr", 0.05))
 
         self.active_sh_degree = 0
         self.max_sh_degree = 0
@@ -214,9 +212,6 @@ class OctreeFeatureMap:
         if self._xyz.shape[0] == 0:
             return
         self.log_odds.data.clamp_(self.min_log_odds, self.max_log_odds)
-        static_keep = self.n_obs >= 1
-        if static_keep.any():
-            self.log_odds.data[static_keep] = torch.clamp(self.log_odds.data[static_keep], min=0.6)
         delta_v = self.base_voxel_size * torch.pow(2.0, self.anchor_level.float()).unsqueeze(-1)
         min_mult = 0.30 if refine_mode else 0.45
         min_s = torch.log(torch.clamp(min_mult * delta_v, min=1e-5))
@@ -225,6 +220,18 @@ class OctreeFeatureMap:
         if xyz_anchor is not None and xyz_anchor.shape == self._xyz.shape:
             max_disp = 1.50 * delta_v
             self._xyz.data.copy_(torch.clamp(self._xyz.data, xyz_anchor - max_disp, xyz_anchor + max_disp))
+
+    @torch.no_grad()
+    def prune_low_opacity(self, min_logit: float = -2.2) -> int:
+        """Prune transient ghosts whose opacity was driven near zero by multi-view photometric optimization."""
+        if self._xyz.shape[0] == 0:
+            return 0
+        dead = self.log_odds.detach().squeeze(-1) < float(min_logit)
+        n_pruned = int(dead.sum().item())
+        if n_pruned > 0 and n_pruned < self._xyz.shape[0]:
+            fdc = self._filter_anchors(~dead)
+            self._refresh_optimizer(fdc)
+        return n_pruned
 
     @torch.no_grad()
     def sync_local_from_world(self) -> None:
@@ -556,6 +563,7 @@ class OctreeFeatureMap:
         w_static: torch.Tensor,
         feat_16_hwc: torch.Tensor,
         allow_coarsen: bool = True,
+        init_mode: bool = False,
     ) -> int:
         H = int(viewpoint.image_height)
         W = int(viewpoint.image_width)
@@ -637,59 +645,10 @@ class OctreeFeatureMap:
                 )
                 sky_w_flat[:, hit_bins] = torch.clamp(new_w, max=50.0)
 
-        # 2) Edge-safe, monocular-jitter-tolerant free-space carving on transient anchors
+        # 2) Surface insertion & Bayesian EMA fusion (no free-space carving heuristics;
+        # multi-view photometric optimization naturally drives any transient ghost opacity to 0)
         if self._xyz.shape[0] > 0:
             self.sync_local_from_world()
-            w2c = torch.linalg.inv(c2w)
-            p_cam = self._xyz.detach() @ w2c[:3, :3].transpose(0, 1) + w2c[:3, 3]
-            front_idx = torch.where(p_cam[:, 2] > 0.1)[0]
-            if front_idx.numel() > 0:
-                pf = p_cam[front_idx]
-                zf = pf[:, 2]
-                u_px = torch.round(pf[:, 0] / zf * viewpoint.fx + viewpoint.cx).long()
-                v_px = torch.round(pf[:, 1] / zf * viewpoint.fy + viewpoint.cy).long()
-                in_img = (u_px >= 0) & (u_px < W) & (v_px >= 0) & (v_px < H)
-                if in_img.any():
-                    vis_idx = front_idx[in_img]
-                    uv_v, uv_u = v_px[in_img], u_px[in_img]
-                    z_vis = zf[in_img]
-                    # 7x7 min-pool protects foreground object/table edges from adjacent background depth
-                    valid_depth_for_min = torch.where(depth > 0.1, depth, torch.full_like(depth, 1e6))
-                    d_obs_min = -F.max_pool2d(
-                        -valid_depth_for_min.unsqueeze(0).unsqueeze(0), kernel_size=7, stride=1, padding=3
-                    ).squeeze(0).squeeze(0)
-                    d_min_v = d_obs_min[uv_v, uv_u]
-                    d_raw_v = depth[uv_v, uv_u]
-                    w_obs = w_map[uv_v, uv_u]
-                    # DINO-verified free-space carving: NEVER delete a static surface whose DINO feature
-                    # matches the new view (even under monocular depth jitter). Only carve genuine near/mid
-                    # dynamic actor ghosts whose 16D DINO feature disagrees (cos_sim < 0.50) with the background.
-                    obs_feat_v = feat_16_chw[:, uv_v, uv_u].transpose(0, 1)
-                    feat_cos = (self.feat_16[vis_idx] * obs_feat_v).sum(dim=-1)
-                    margin = torch.clamp(0.20 * d_min_v, min=0.35)
-                    carve = (
-                        (z_vis < 15.0)
-                        & (w_obs > 0.75)
-                        & (feat_cos < 0.50)
-                        & (d_min_v < 1e5)
-                        & (z_vis < d_min_v - margin)
-                    )
-                    if carve.any():
-                        c_idx = vis_idx[carve]
-                        new_lo = torch.clamp(
-                            self.log_odds.detach()[c_idx] - (w_obs[carve] * self.free_log_odds).unsqueeze(-1),
-                            min=self.min_log_odds,
-                        )
-                        lo_work = self.log_odds.detach().clone()
-                        lo_work[c_idx] = new_lo
-                        self.log_odds = lo_work
-                        # Clear static_keep protection on DINO-verified carved ghosts so clamp_params doesn't hold them opaque
-                        self.n_obs[c_idx] = 0
-                        evict = self.log_odds.squeeze(-1) < self.evict_log_odds
-                        if evict.any():
-                            f_dc_work = self._filter_anchors(~evict, f_dc_work)
-
-        # 3) Surface insertion & Bayesian EMA fusion
         v_grid, u_grid = torch.meshgrid(
             torch.arange(H, device=self.device, dtype=torch.float32),
             torch.arange(W, device=self.device, dtype=torch.float32),
@@ -833,8 +792,12 @@ class OctreeFeatureMap:
                 torch.clamp(torch.cat([1.10 * delta_v, 1.10 * delta_v, 0.25 * delta_v], dim=-1), min=1e-6)
             )
             w_new = w_mean[unm].unsqueeze(-1)
-            # High initial opacity (~0.90-0.92) on static surfaces prevents background bleed & pinholes
-            lo_new = torch.clamp(1.2 + w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
+            # Start init anchors at opacity=0.5 (logit=0) so multi-view photometric consensus cleanly
+            # separates static walls (opacity->0.95) from Frame-0 moving actors (opacity->0).
+            if init_mode:
+                lo_new = torch.zeros_like(w_new)
+            else:
+                lo_new = torch.clamp(0.4 + w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
             fdc_new = RGB2SH(rgb_u[unm]).unsqueeze(1)
 
             self.keys = torch.cat([self.keys, uniq_keys[unm]], dim=0)
