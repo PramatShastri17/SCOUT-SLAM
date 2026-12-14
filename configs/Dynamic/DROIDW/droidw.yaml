@@ -4,7 +4,7 @@ dataset: 'droidw'
 refine_non_keyframe_poses: False # if True, refine non-keyframe poses against the 3DGS map (slow, ~0.5s/frame, minimal improvement)
 
 data:
-  root_folder: /data/SLAM Data/DROID-W
+  root_folder: ./datasets//DROID-W
   output: ./output/DROID-W
 
 cam:
