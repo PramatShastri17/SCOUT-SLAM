@@ -105,6 +105,10 @@ class GaussianPacket:
     ):
         self.has_gaussians = False
         self.feat_rgb = None
+        self.octree_keys = None
+        self.octree_levels = None
+        self.octree_base_voxel_size = None
+        self.octree_num_levels = 9
         if gaussians is not None:
             self.has_gaussians = True
             self.get_xyz = gaussians.get_xyz.detach().clone()
@@ -120,6 +124,13 @@ class GaussianPacket:
                     .half()
                     .contiguous()
                 )
+            if hasattr(gaussians, "keys") and hasattr(gaussians, "anchor_level"):
+                self.octree_keys = gaussians.keys.detach().cpu().numpy().copy()
+                self.octree_levels = (
+                    gaussians.anchor_level.detach().cpu().numpy().astype(np.uint8, copy=True)
+                )
+                self.octree_base_voxel_size = float(getattr(gaussians, "base_voxel_size", 0.02))
+                self.octree_num_levels = int(getattr(gaussians, "num_levels", 9))
 
             self._rotation = gaussians._rotation.detach().clone()
             self.rotation_activation = torch.nn.functional.normalize

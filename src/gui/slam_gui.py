@@ -54,6 +54,45 @@ def Log(*args, tag="MonoGS"):
 
 o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
 
+# Distinct cool->warm RGB palette per octree level L=0 (finest) .. L=8 (coarsest)
+_OCTREE_LEVEL_COLORS = np.array(
+    [
+        [0.10, 0.55, 0.95],  # L0: blue (finest close detail)
+        [0.00, 0.85, 0.85],  # L1: cyan
+        [0.15, 0.85, 0.35],  # L2: green
+        [0.98, 0.88, 0.15],  # L3: yellow
+        [1.00, 0.52, 0.10],  # L4: orange
+        [0.95, 0.18, 0.22],  # L5: red
+        [0.85, 0.20, 0.85],  # L6: magenta
+        [0.55, 0.30, 0.95],  # L7: violet
+        [0.90, 0.85, 1.00],  # L8: lavender
+    ],
+    dtype=np.float32,
+)
+
+_UNIT_CUBE_CORNERS = np.array(
+    [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ],
+    dtype=np.float32,
+)
+
+_UNIT_CUBE_EDGES = np.array(
+    [
+        [0, 1], [1, 2], [2, 3], [3, 0],
+        [4, 5], [5, 6], [6, 7], [7, 4],
+        [0, 4], [1, 5], [2, 6], [3, 7],
+    ],
+    dtype=np.int32,
+)
+
 
 class SLAM_GUI:
     def __init__(self, params_gui=None):
@@ -122,6 +161,10 @@ class SLAM_GUI:
         self.lit = rendering.MaterialRecord()
         self.lit.shader = "unlitLine"
         self.lit.line_width = 5.0
+
+        self.lit_octree = rendering.MaterialRecord()
+        self.lit_octree.shader = "unlitLine"
+        self.lit_octree.line_width = 1.5
 
         self.lit_geo = rendering.MaterialRecord()
         self.lit_geo.shader = "defaultUnlit"
@@ -192,6 +235,13 @@ class SLAM_GUI:
         self.axis_chbox.set_on_checked(self._on_axis_chbox)
         chbox_tile_3dobj.add_child(self.axis_chbox)
 
+        chbox_tile_octree = gui.Horiz(0.5 * em, gui.Margins(margin))
+        self.octree_grid_chbox = gui.Checkbox("Octree Grid")
+        self.octree_grid_chbox.checked = True
+        self.octree_grid_chbox.set_on_checked(self._on_octree_grid_chbox)
+        chbox_tile_octree.add_child(self.octree_grid_chbox)
+        self.panel.add_child(chbox_tile_octree)
+
         self.panel.add_child(gui.Label("Rendering options"))
         chbox_tile_geometry = gui.Horiz(0.5 * em, gui.Margins(margin))
 
@@ -208,6 +258,10 @@ class SLAM_GUI:
         chbox_tile_geometry.add_child(self.feature_chbox)
 
         chbox_tile_shader = gui.Horiz(0.5 * em, gui.Margins(margin))
+
+        self.octree_level_chbox = gui.Checkbox("Octree Level")
+        self.octree_level_chbox.checked = False
+        chbox_tile_shader.add_child(self.octree_level_chbox)
 
         self.time_shader_chbox = gui.Checkbox("Time Shader")
         self.time_shader_chbox.checked = False
@@ -360,6 +414,105 @@ class SLAM_GUI:
         else:
             self.widget3d.scene.remove_geometry(name)
 
+    def _on_octree_grid_chbox(self, is_checked):
+        self._update_octree_grid(is_checked=is_checked)
+
+    @staticmethod
+    def _build_octree_wireframe(
+        keys: np.ndarray,
+        levels: np.ndarray,
+        base_voxel_size: float,
+        num_levels: int = 9,
+        max_cubes: int = 3500,
+    ):
+        """Build a color-coded multi-resolution Open3D LineSet of occupied octree voxel cubes."""
+        if keys is None or keys.size == 0:
+            return None
+
+        active_lvls = [l for l in range(num_levels - 1, -1, -1) if np.any(levels == l)]
+        if not active_lvls:
+            return None
+
+        selected_parts = []
+        remaining = int(max_cubes)
+        for pos, lvl_val in enumerate(active_lvls):
+            if remaining <= 0:
+                break
+            lvl_keys = keys[levels == lvl_val]
+            n_l = int(lvl_keys.shape[0])
+            lvls_left = len(active_lvls) - pos
+            budget = max(1, remaining // lvls_left)
+            if n_l <= budget:
+                selected_parts.append(lvl_keys)
+                remaining -= n_l
+            else:
+                # Deterministic hash mixing (cx, cy, cz) keeps the exact same voxels visible across frames (zero flicker)
+                with np.errstate(over="ignore"):
+                    k_u64 = lvl_keys.astype(np.uint64)
+                    k_mix = k_u64 ^ (k_u64 >> np.uint64(23))
+                    h = ((k_mix * np.uint64(2654435761)) >> np.uint64(16)) & np.uint64(0xFFFF)
+                thresh = max(1, int((budget / float(n_l)) * 65536))
+                sub = lvl_keys[h < thresh]
+                if sub.shape[0] > budget:
+                    sub = sub[:budget]
+                elif sub.shape[0] == 0:
+                    sub = lvl_keys[:budget]
+                selected_parts.append(sub)
+                remaining -= int(sub.shape[0])
+
+        sel_keys = np.concatenate(selected_parts, axis=0)
+        k_cnt = int(sel_keys.shape[0])
+        if k_cnt == 0:
+            return None
+
+        sel_lvl = ((sel_keys >> 57) & 0x3F).astype(np.int32)
+        cx = ((sel_keys >> 38) & 0x7FFFF).astype(np.int64) - 262144
+        cy = ((sel_keys >> 19) & 0x7FFFF).astype(np.int64) - 262144
+        cz = (sel_keys & 0x7FFFF).astype(np.int64) - 262144
+
+        voxel_size = float(base_voxel_size) * np.exp2(sel_lvl.astype(np.float32))
+        p_min = np.stack([cx, cy, cz], axis=-1).astype(np.float32) * voxel_size[:, None]
+
+        pts = p_min[:, None, :] + _UNIT_CUBE_CORNERS[None, :, :] * voxel_size[:, None, None]
+        pts = pts.reshape(-1, 3).astype(np.float64)
+
+        base_idx = (np.arange(k_cnt, dtype=np.int32) * 8)[:, None, None]
+        lines = (_UNIT_CUBE_EDGES[None, :, :] + base_idx).reshape(-1, 2)
+
+        cube_cols = _OCTREE_LEVEL_COLORS[np.clip(sel_lvl, 0, len(_OCTREE_LEVEL_COLORS) - 1)]
+        colors = np.repeat(cube_cols, 12, axis=0).astype(np.float64)
+
+        line_set = o3d.geometry.LineSet()
+        line_set.points = o3d.utility.Vector3dVector(pts)
+        line_set.lines = o3d.utility.Vector2iVector(lines)
+        line_set.colors = o3d.utility.Vector3dVector(colors)
+        return line_set
+
+    def _update_octree_grid(self, is_checked=None):
+        name = "octree_grid"
+        if is_checked is None:
+            is_checked = self.octree_grid_chbox.checked
+        try:
+            self.widget3d.scene.remove_geometry(name)
+        except Exception:
+            pass
+        if not is_checked or self.gaussian_cur is None:
+            return
+        keys = getattr(self.gaussian_cur, "octree_keys", None)
+        levels = getattr(self.gaussian_cur, "octree_levels", None)
+        base_vs = getattr(self.gaussian_cur, "octree_base_voxel_size", None)
+        if keys is None or levels is None or base_vs is None or keys.size == 0:
+            return
+        line_set = self._build_octree_wireframe(
+            keys,
+            levels,
+            base_vs,
+            num_levels=int(getattr(self.gaussian_cur, "octree_num_levels", 9)),
+            max_cubes=3500,
+        )
+        if line_set is not None:
+            self.widget3d.scene.add_geometry(name, line_set, self.lit_octree)
+
     def _on_kf_window_chbox(self, is_checked):
         if self.kf_window is None:
             return
@@ -445,9 +598,20 @@ class SLAM_GUI:
 
         if gaussian_packet.has_gaussians:
             self.gaussian_cur = gaussian_packet
-            self.output_info.text = "Number of Gaussians: {}".format(
-                self.gaussian_cur.get_xyz.shape[0]
-            )
+            n_pts = self.gaussian_cur.get_xyz.shape[0]
+            levels = getattr(self.gaussian_cur, "octree_levels", None)
+            if levels is not None and levels.size > 0:
+                counts = np.bincount(levels, minlength=int(getattr(self.gaussian_cur, "octree_num_levels", 9)))
+                lvl_parts = [
+                    f"L{i}:{c/1000.0:.1f}k" if c >= 1000 else f"L{i}:{c}"
+                    for i, c in enumerate(counts)
+                    if c > 0
+                ]
+                self.output_info.text = f"Surfels: {n_pts:,} | " + " ".join(lvl_parts)
+                if self.octree_grid_chbox.checked:
+                    self._update_octree_grid(is_checked=True)
+            else:
+                self.output_info.text = "Number of Gaussians: {}".format(n_pts)
             self.init = True
 
         if gaussian_packet.current_frame is not None:
@@ -680,6 +844,29 @@ class SLAM_GUI:
             )
             self.gaussian_cur.get_features = features
         elif (
+            self.octree_level_chbox.checked
+            and self.gaussian_cur is not None
+            and type(self.gaussian_cur) == GaussianPacket
+            and getattr(self.gaussian_cur, "octree_levels", None) is not None
+            and self.gaussian_cur.octree_levels.size > 0
+        ):
+            features = self.gaussian_cur.get_features
+            lvl_idx = np.clip(self.gaussian_cur.octree_levels, 0, len(_OCTREE_LEVEL_COLORS) - 1)
+            lvl_rgb = torch.from_numpy(_OCTREE_LEVEL_COLORS[lvl_idx]).to(
+                device=features.device, dtype=features.dtype
+            )
+            lvl_sh = torch.zeros_like(features)
+            lvl_sh[:, 0, :] = (lvl_rgb - 0.5) / 0.28209479177387814
+            self.gaussian_cur.get_features = lvl_sh
+            rendering_data = render(
+                current_cam,
+                self.gaussian_cur,
+                self.pipe,
+                self.background,
+                self.scaling_slider.double_value,
+            )
+            self.gaussian_cur.get_features = features
+        elif (
             self.time_shader_chbox.checked
             and self.gaussian_cur is not None
             and type(self.gaussian_cur) == GaussianPacket
@@ -770,6 +957,13 @@ class SLAM_GUI:
             ):
                 feat_rgb_np = self.gaussian_cur.feat_rgb.float().cpu().numpy()
                 self.gaussians_gl.sh = (feat_rgb_np - 0.5) / 0.28209479177387814
+            elif (
+                self.octree_level_chbox.checked
+                and getattr(self.gaussian_cur, "octree_levels", None) is not None
+                and self.gaussian_cur.octree_levels.size > 0
+            ):
+                lvl_idx = np.clip(self.gaussian_cur.octree_levels, 0, len(_OCTREE_LEVEL_COLORS) - 1)
+                self.gaussians_gl.sh = (_OCTREE_LEVEL_COLORS[lvl_idx] - 0.5) / 0.28209479177387814
             else:
                 self.gaussians_gl.sh = self.gaussian_cur.get_features.cpu().numpy()[:, 0, :]
 
