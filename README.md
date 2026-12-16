@@ -34,10 +34,11 @@ conda create --name scout-slam python=3.12 -y
 conda activate scout-slam
 ```
 
-3. **Install CUDA toolkit and PyTorch packages** *(example below uses CUDA 13.0 / PyTorch 2.10; CUDA 11.8 / 12.x with matching PyTorch wheels is also supported)*:
+3. **Install CUDA toolkit and PyTorch packages** *(pinning `cuda-toolkit=13.0.*` and GCC 12 avoids Conda `defaults` pulling CUDA 13.4 + GCC 14, which breaks `nvcc` on PyTorch headers)*:
 ```bash
 pip install uv
-conda install --channel "nvidia/label/cuda-13.0.1" cuda-toolkit -y
+conda install -c "nvidia/label/cuda-13.0.1" -c conda-forge "cuda-toolkit=13.0.*" "gcc_linux-64=12.*" "gxx_linux-64=12.*" -y
+conda deactivate && conda activate scout-slam
 uv pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu130
 uv pip install torch-scatter -f https://data.pyg.org/whl/torch-2.10.0+cu130.html
 uv pip install -U xformers==0.0.34 --index-url https://download.pytorch.org/whl/cu130

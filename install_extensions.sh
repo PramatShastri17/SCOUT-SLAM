@@ -1,6 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Guard against GCC >= 14 with nvcc/cudafe++, which strips 'typename' in
+# PyTorch's ATen/core/List_inl.h and fails compilation.
+ACTIVE_CXX="${CXX:-c++}"
+if command -v "${ACTIVE_CXX}" >/dev/null 2>&1; then
+  GCC_MAJOR="$("${ACTIVE_CXX}" -dumpfullversion -dumpversion 2>/dev/null | cut -d. -f1 || echo 0)"
+  if [ "${GCC_MAJOR}" -ge 14 ] 2>/dev/null; then
+    FALLBACK_GXX=""
+    for cand in g++-12 g++-11 /usr/bin/g++-12 /usr/bin/g++-11 /usr/bin/g++ g++-13 /usr/bin/g++-13; do
+      if command -v "${cand}" >/dev/null 2>&1; then
+        CAND_MAJOR="$("${cand}" -dumpfullversion -dumpversion 2>/dev/null | cut -d. -f1 || echo 99)"
+        if [ "${CAND_MAJOR}" -lt 14 ] 2>/dev/null; then
+          FALLBACK_GXX="$(command -v "${cand}")"
+          CAND_DIR="$(dirname "${FALLBACK_GXX}")"
+          CAND_BASE="$(basename "${FALLBACK_GXX}")"
+          FALLBACK_GCC="${CAND_DIR}/${CAND_BASE/g++/gcc}"
+          break
+        fi
+      fi
+    done
+    if [ -n "${FALLBACK_GXX}" ] && [ -x "${FALLBACK_GCC}" ]; then
+      echo "[WARN] Active CXX (${ACTIVE_CXX}) is GCC ${GCC_MAJOR}, which is incompatible with nvcc + PyTorch headers."
+      echo "[INFO] Switching host compiler to ${FALLBACK_GXX} (GCC ${CAND_MAJOR})."
+      export CC="${FALLBACK_GCC}"
+      export CXX="${FALLBACK_GXX}"
+      export CUDAHOSTCXX="${FALLBACK_GXX}"
+      GCC_MAJOR="${CAND_MAJOR}"
+    else
+      echo "[ERROR] Active CXX (${ACTIVE_CXX}) is GCC ${GCC_MAJOR}, which fails with nvcc on PyTorch's ATen/core/List_inl.h." >&2
+      echo "Install GCC 12 in your Conda environment and re-activate before running this script:" >&2
+      echo "  conda install -c conda-forge \"gcc_linux-64=12.*\" \"gxx_linux-64=12.*\" -y && conda deactivate && conda activate \${CONDA_DEFAULT_ENV}" >&2
+      exit 1
+    fi
+  fi
+  # GCC 13 removed transitive <cstdint> from <iostream>, breaking thirdparty/diff-gaussian-rasterization-w-pose
+  if [ "${GCC_MAJOR}" -eq 13 ] 2>/dev/null; then
+    export CXXFLAGS="${CXXFLAGS:-} -include cstdint"
+    export NVCC_PREPEND_FLAGS="${NVCC_PREPEND_FLAGS:-} --pre-include=cstdint"
+  fi
+fi
+
 # Compute a TORCH_CUDA_ARCH_LIST compatible with both the active GPU and the
 # installed nvcc/PyTorch build (overrides any stale TORCH_CUDA_ARCH_LIST such
 # as 10.0 under CUDA 11.8; set SCOUT_CUDA_ARCH to override manually).
