@@ -1,202 +1,201 @@
 <p align="center">
-
-  <h1 align="center">SCOUT-SLAM: Structurally-COupled UncertainTy-Aware 3DGS SLAM in the Wild</h1>
-
-<p align="center">
-TBD
+  <h1 align="center">SCOUT-SLAM: Structurally-Coupled Dual Uncertainty-Aware 3DGS SLAM in the Wild</h1>
 </p>
-<br>
-
-
 
 <br>
+
 <!-- TABLE OF CONTENTS -->
 <details open="open" style='padding: 10px; border-radius:5px 30px 30px 5px; border-style: solid; border-width: 1px;'>
   <summary>Table of Contents</summary>
   <ol>
-    <li>
-      <a href="#installation">Installation</a>
-    </li>
-    <li>
-      <a href="#quick-demo">Quick Demo</a>
-    </li>
-    <li>
-      <a href="#run">Run</a>
-    </li>
-    <li>
-      <a href="#evaluation">Evaluation</a>
-    </li>
-    <li>
-      <a href="#acknowledgement">Acknowledgement</a>
-    </li>
-    <li>
-      <a href="#citation">Citation</a>
-    </li>
-    <li>
-      <a href="#contact">Contact</a>
-    </li>
+    <li><a href="#installation">Installation</a></li>
+    <li><a href="#quick-demo">Quick Demo</a></li>
+    <li><a href="#run">Run</a></li>
+    <li><a href="#evaluation--runtime-reporting">Evaluation &amp; Runtime Reporting</a></li>
+    <li><a href="#acknowledgement">Acknowledgement</a></li>
+    <li><a href="#citation">Citation</a></li>
   </ol>
 </details>
 
+---
 
 ## Installation
 
-1. First you have to make sure that you clone the repo with the `--recursive` flag.
-The simplest way to do so, is to use [anaconda](https://www.anaconda.com/). 
+1. **Clone the repository with submodules (`--recursive`)**:
 ```bash
-git clone --recursive SCOUT-SLAM
-cd DART-SLAM
+git clone --recursive https://github.com/PramatShastri17/SCOUT-SLAM.git
+cd SCOUT-SLAM
 ```
-2. Creating a new conda environment. 
+*(If you already cloned without `--recursive`, initialize the submodules via `git submodule update --init --recursive`.)*
+
+2. **Create and activate a Conda environment**:
 ```bash
-conda create --name scout-slam python=3.12
+conda create --name scout-slam python=3.12 -y
 conda activate scout-slam
 ```
-3. Install CUDA 13.0 and torch-related pacakges
+
+3. **Install CUDA toolkit and PyTorch packages** *(example below uses CUDA 13.0 / PyTorch 2.10; CUDA 11.8 / 12.x with matching PyTorch wheels is also supported)*:
 ```bash
-pip install uv # effecient package manager
-conda install --channel "nvidia/label/cuda-13.0.1" cuda-toolkit
+pip install uv
+conda install --channel "nvidia/label/cuda-13.0.1" cuda-toolkit -y
 uv pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu130
 uv pip install torch-scatter -f https://data.pyg.org/whl/torch-2.10.0+cu130.html
 uv pip install -U xformers==0.0.34 --index-url https://download.pytorch.org/whl/cu130
 ```
-4. Install setuptools with a specific version. The latest version will cause some errors for steps 5 and 7. You can also skip this step and do step 5 and 7 without edit mode (remove ``-e``), see [issue](https://github.com/GradientSpaces/WildGS-SLAM/issues/50)
+
+4. **Pin `setuptools` for editable CUDA extension builds** *(see [WildGS-SLAM#50](https://github.com/GradientSpaces/WildGS-SLAM/issues/50))*:
 ```bash
-pip install setuptools==78.1.1
+pip install setuptools==78.1.1 ninja
 ```
-5. Install the remaining dependencies.
+
+5. **Build and install all CUDA extensions** (`lietorch`, `diff-gaussian-rasterization-w-pose`, `simple-knn`, `droid_backends`, and `mfc_backends`):
 ```bash
-uv pip install -e thirdparty/lietorch/ --no-build-isolation
-uv pip install -e thirdparty/diff-gaussian-rasterization-w-pose/ --no-build-isolation
-python -m pip install thirdparty/simple-knn/ --no-build-isolation
+bash install_extensions.sh
 ```
-6. Check installation.
+`install_extensions.sh` automatically detects your active GPU compute capability and `nvcc` version to set a compatible `TORCH_CUDA_ARCH_LIST` (preventing `ValueError: Unknown CUDA arch` errors without modifying third-party submodules). To override manually:
 ```bash
-python -c "import torch; import lietorch; import simple_knn; import diff_gaussian_rasterization; print(torch.cuda.is_available())"
+SCOUT_CUDA_ARCH="8.9+PTX" bash install_extensions.sh
 ```
-7. Now install the droid backends and the other requirements
+
+6. **Verify CUDA extensions**:
 ```bash
-python -m pip install -e . --no-build-isolation
+python -c "import torch, lietorch, simple_knn, diff_gaussian_rasterization, droid_backends, mfc_backends; print('CUDA available:', torch.cuda.is_available())"
+```
+
+7. **Install remaining Python dependencies**:
+```bash
 python -m pip install -r requirements.txt --no-build-isolation
 ```
-8. Install MMCV (used by metric depth estimator)
+
+8. **Install `mmcv` (required by Metric3D v2)**:
 ```bash
-# Build from source for cu130 (latest is v2.2.0). Not available directly.
-git clone https://github.com/open-mmlab/mmcv.git # Anywhere else
-# Ensure in activate conda env
-cd mmcv
+# If prebuilt wheels are unavailable for your CUDA/PyTorch combination, build from source outside this repo:
+git clone https://github.com/open-mmlab/mmcv.git ../mmcv
+cd ../mmcv
 python setup.py develop
+cd ../SCOUT-SLAM
 ```
-9. Download the pretained models [droid.pth](https://drive.google.com/file/d/1PpqVt1H4maBa_GbPJp4NwxRsd9jk-elh/view?usp=sharing), put it inside the `pretrained` folder.
+
+9. **Download pretrained weights**:
+   - Download [droid.pth](https://drive.google.com/file/d/1PpqVt1H4maBa_GbPJp4NwxRsd9jk-elh/view?usp=sharing) and place it under `./pretrained/droid.pth`.
+   - On a fresh machine, populate the local `torch.hub` cache for **FiT3D** and **Metric3D v2** once (subsequent runs load offline from `torch.hub.get_dir()`):
+     ```bash
+     python -c "import torch; torch.hub.load('ywyue/FiT3D', 'dinov2_reg_small_fine'); torch.hub.load('yvanyin/metric3d', 'metric3d_vit_large', pretrain=True)"
+     ```
+   - *(Optional, if using Depth-Anything-V2 metric priors such as `dpt2_vitl_hypersim_20`)* Place the checkpoint at `./pretrained/depth_anything_v2_metric_{dataset}_{encoder}.pth`.
+
+---
 
 ## Quick Demo
-First download and zip the crowd sequence of Wild-SLAM dataset
+
+Download the `crowd` demo sequence from the Wild-SLAM Mocap dataset:
 ```bash
 bash scripts_downloading/download_demo_data.sh
 ```
-Then, run WildGS-SLAM by the following command:
-```
-python run.py  ./configs/Dynamic/Wild_SLAM_Mocap/crowd_demo.yaml
+
+Run SCOUT-SLAM:
+```bash
+python run.py ./configs/Dynamic/Wild_SLAM_Mocap/crowd_demo.yaml
 ```
 
-If you encounter a CUDA out-of-memory error, a quick fix is to lower the image resolution. For example, add the following lines to your ```configs/Dynamic/Wild_SLAM_Mocap/crowd_demo.yaml``` file:
-```bash
+If you encounter a CUDA out-of-memory error on smaller GPUs, lower the output resolution in your config YAML:
+```yaml
 cam:
   H_out: 240
   W_out: 400
 ```
 
+---
+
 ## Run
 
-### Wild-SLAM Mocap Dataset ([🤗 Hugging Face](https://huggingface.co/datasets/gradient-spaces/Wild-SLAM/tree/main/Mocap))
-Download the dataset by the following command. Although WildGS-SLAM is a monocular SLAM system, we also provide depth frames for other RGB-D SLAM methods. The following command only downloads the 10 dynamic sequences. However, we also provide some static sequences. Please check the huggingface page to download them if you are interested in testing with these sequences.
+### Wild-SLAM Mocap Dataset ([Hugging Face](https://huggingface.co/datasets/gradient-spaces/Wild-SLAM/tree/main/Mocap))
+Download the 10 dynamic sequences:
 ```bash
 bash scripts_downloading/download_wild_slam_mocap_scene1.sh
 bash scripts_downloading/download_wild_slam_mocap_scene2.sh
 ```
-You can run WildGS-SLAM via the following command:
+Run a single sequence or all dynamic sequences:
 ```bash
-python run.py  ./configs/Dynamic/Wild_SLAM_Mocap/{config_file} #run a single sequence
-bash scripts_run/run_wild_slam_mocap_all.sh #run all dynamic sequences
+python run.py ./configs/Dynamic/Wild_SLAM_Mocap/{config_file}
+bash scripts_run/run_wild_slam_mocap_all.sh
 ```
 
-### Wild-SLAM iPhone Dataset ([🤗 Hugging Face](https://huggingface.co/datasets/gradient-spaces/Wild-SLAM/tree/main/iPhone))
-Download the dataset by the following command:
+### Wild-SLAM iPhone Dataset ([Hugging Face](https://huggingface.co/datasets/gradient-spaces/Wild-SLAM/tree/main/iPhone))
+Download and run on casual handheld iPhone sequences (no ground-truth poses):
 ```bash
 bash scripts_downloading/download_wild_slam_iphone.sh
+python run.py ./configs/Dynamic/Wild_SLAM_iPhone/{config_file}
 ```
-
-You can run WildGS-SLAM on any of the sequences via the following command:
-```bash
-python run.py  ./configs/Dynamic/Wild_SLAM_iPhone/{config_file} #run a single sequence
-```
-The data is collected by an iPhone and no GT camera pose is available. Therefore, it will be no files related to pose evaluation saved.
 
 ### Bonn Dynamic Dataset
-Download the data as below and the data is saved into the `./Datasets/Bonn` folder. Note that the script only downloads the 8 sequences reported in the paper. To get other sequences, you can download from the [webiste of Bonn Dynamic Dataset](https://www.ipb.uni-bonn.de/data/rgbd-dynamic-dataset/index.html).
+Download the 8 dynamic sequences into `./Datasets/Bonn` (additional sequences are available on the [Bonn Dynamic Dataset website](https://www.ipb.uni-bonn.de/data/rgbd-dynamic-dataset/index.html)):
 ```bash
 bash scripts_downloading/download_bonn.sh
 ```
-You can run WildGS-SLAM via the following command:
+Run a single sequence or all 8 sequences:
 ```bash
-python run.py  ./configs/Dynamic/Bonn/{config_file} #run a single sequence
-bash scripts_run/run_bonn_all.sh #run all dynamic sequences
+python run.py ./configs/Dynamic/Bonn/{config_file}
+bash scripts_run/run_bonn_all.sh
 ```
-We have prepared config files for the 8 sequences. Note that this dataset needs preprocessing the pose. We have implemented that in the dataloader. If you want to test with sequences other than the ones provided, don't forget to specify ```dataset: 'bonn_dynamic'``` in your config file. The easiest way is to inherit from ```bonn_dynamic.yaml```.
+*(When creating a custom Bonn config, inherit from `bonn_dynamic.yaml` or set `dataset: 'bonn_dynamic'`.)*
 
-### TUM RGB-D (dynamic) Dataset
-Download the data (9 dynamic sequences) as below and the data is saved into the `./Datasets/TUM_RGBD` folder. 
+### TUM RGB-D Dynamic Dataset
+Download the 9 dynamic sequences into `./Datasets/TUM_RGBD`:
 ```bash
 bash scripts_downloading/download_tum.sh
 ```
-The config files for 9 dynamic sequences of this dataset can be found under ```./configs/Dynamic/TUM_RGBD```. You can run WildGS-SLAM as the following:
+Run a single sequence or all 9 dynamic sequences:
 ```bash
-python run.py  ./configs/Dynamic/TUM_RGBD/{config_file} #run a single sequence
-bash scripts_run/run_tum_dynamic_all.sh #run all dynamic sequences
+python run.py ./configs/Dynamic/TUM_RGBD/{config_file}
+bash scripts_run/run_tum_dynamic_all.sh
 ```
 
-### Your own dataset
-1. Organize your image frames in the following structure:
-```yaml
-- {Path_to_your_data}
-  - rgb
-    - frame_00000.png
-    - frame_00001.png
-    - ...
+### Outdoor / Custom Monocular Sequences (`DROID-W`, `YouTube`, or Your Own Data)
+Configs for **DROID-W** (`./configs/Dynamic/DROIDW/`) and **YouTube** (`./configs/Dynamic/YouTube/`) are also provided. To run on your own monocular RGB sequence:
+1. Place RGB frames under:
+```text
+{Path_to_your_data}/
+  └── rgb/
+        ├── frame_00000.png
+        ├── frame_00001.png
+        └── ...
 ```
-
-2. Set up your config file using the template at: ``./configs/Custom/custom_template.yaml``. 
-Modify the path to your input_folder and change the scene name.
-Update the intrinsic parameters to match your dataset.
-
-3. Run WildGS-SLAM!
+2. Copy `./configs/Custom/custom_template.yaml`, update `input_folder`, `scene`, and camera intrinsics `cam`, and run:
 ```bash
 python run.py {Path_to_your_config}
 ```
 
- ## Evaluation
- TBD
-<!--
-### Camera poses
-The camera trajectories will be automatically evaluated after each run of WildGS-SLAM (if GT pose is provided). Statistics of the results are summarized in ```{save_dir}/traj/metrics_full_traj.txt```. The estimated camera poses are saved in ```{save_dir}/traj/est_poses_full.txt``` following the [TUM format](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats).
+---
 
-We provide a python script to summarize the RMSE of ATE [cm]:
-```bash
-python scripts_run/summarize_pose_eval.py
-```
+## Evaluation & Runtime Reporting
 
-### Novel View Synthesis
-Only support for Wild-SLAM Mocap dataset.
-```bash
-python eval_map/nvs_wild_slam.py
-``` -->
+Each run writes its outputs to `{output}/{scene}/`:
+
+- **Camera Trajectory Accuracy (ATE RMSE)**:
+  - Automatically evaluated whenever ground-truth poses are available and saved to `{save_dir}/traj/metrics_full_traj.txt` and `{save_dir}/traj/est_poses_full.txt` ([TUM format](https://cvg.cit.tum.de/data/datasets/rgbd-dataset/file_formats)).
+  - Consolidate ATE RMSE `[cm]` across all evaluated scenes in `./output`:
+    ```bash
+    python scripts_run/summarize_pose_eval.py
+    ```
+- **Static Map & Rendering Quality (PSNR / SSIM / LPIPS)**:
+  - Keyframe rendering metrics are saved to `{save_dir}/mapping_metrics_before_refine.csv` and `{save_dir}/mapping_metrics_after_refine.csv`, alongside `{save_dir}/final_gs.ply`, `{save_dir}/showcase_video.mp4`, and rendered plots under `{save_dir}/plots_after_refine/`.
+  - For Novel View Synthesis evaluation on Wild-SLAM Mocap:
+    ```bash
+    python eval_map/nvs_wild_slam.py
+    ```
+- **Runtime (FPS / Latency) & Peak GPU VRAM**:
+  - Automatically logged to `{save_dir}/fps_stats.txt`, reporting online **`Overall FPS`**, **`ms/frame`**, **`Tracking FPS` (`ms/KF`)**, **`Mapping FPS` (`ms/KF`)**, per-process and combined **Peak Allocated / Reserved VRAM**, and offline Global BA / 20k refinement timings.
+  - For headless benchmarking, set `gui: False` and `online_plotting: False` in [configs/wildgs_slam.yaml](configs/wildgs_slam.yaml).
+
+---
 
 ## Acknowledgement
-We adapted some codes from some awesome repositories including [MonoGS](https://github.com/muskie82/MonoGS), [DROID-SLAM](https://github.com/princeton-vl/DROID-SLAM), [Splat-SLAM](https://github.com/google-research/Splat-SLAM), [GIORIE-SLAM](https://github.com/zhangganlin/GlORIE-SLAM), [nerf-on-the-go](https://github.com/cvg/nerf-on-the-go) and [Metric3D V2](https://github.com/YvanYin/Metric3D). Thanks for making codes publicly available. 
+We build upon several excellent open-source projects, including [WildGS-SLAM](https://github.com/GradientSpaces/WildGS-SLAM), [MonoGS](https://github.com/muskie82/MonoGS), [DROID-SLAM](https://github.com/princeton-vl/DROID-SLAM), [Splat-SLAM](https://github.com/google-research/Splat-SLAM), [GlORIE-SLAM](https://github.com/zhangganlin/GlORIE-SLAM), [NeRF On-the-go](https://github.com/cvg/nerf-on-the-go), [FiT3D](https://github.com/ywyue/FiT3D), and [Metric3D v2](https://github.com/YvanYin/Metric3D). We thank the authors for making their code publicly available.
 
 ## Citation
 
-If you find our code or paper useful, please cite
+If you find our code or paper useful, please cite:
 ```bibtex
 @article{karthik2026scout,
   title={SCOUT-SLAM: Structurally-Coupled Dual Uncertainty-Aware 3DGS SLAM in the Wild},
@@ -205,6 +204,3 @@ If you find our code or paper useful, please cite
   year={2026}
 }
 ```
-
-## Contact
-TBD

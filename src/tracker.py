@@ -8,6 +8,7 @@ from src.utils.datasets import BaseDataset
 from src.utils.Printer import Printer,FontColor
 class Tracker:
     def __init__(self, slam, pipe:Connection):
+        self.slam = slam
         self.cfg = slam.cfg
         self.device = self.cfg['device']
         self.net = slam.droid_net
@@ -94,19 +95,26 @@ class Tracker:
             prev_kf_idx = curr_kf_idx
             self.printer.update_pbar()
 
-        self.pipe.send({"is_keyframe":True, "video_idx":None,
-                        "timestamp":None, "just_initialized": False, 
-                        "end":True})
-                        
         self.active_time = (time.time() - overall_start) - wait_time
+        self.peak_vram_alloc_mb = torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+        self.peak_vram_reserved_mb = torch.cuda.max_memory_reserved(self.device) / (1024 ** 2)
 
-        # Release heavy ViT backbones & frontend 4D correlation volumes so Final Global BA
-        # and 20,000-step final_refine in Mapper have maximum GPU VRAM available.
+        if hasattr(self.slam, "stat_track_active_s"):
+            self.slam.stat_track_active_s.value = float(self.active_time)
+            self.slam.stat_track_alloc_mb.value = float(self.peak_vram_alloc_mb)
+            self.slam.stat_track_res_mb.value = float(self.peak_vram_reserved_mb)
+
+        # Release heavy ViT backbones & frontend 4D correlation volumes BEFORE signalling end
+        # so Final Global BA and 20,000-step final_refine in Mapper have maximum GPU VRAM immediately.
         self.motion_filter.metric_depth_estimator = None
         self.motion_filter.feat_extractor = None
         if hasattr(self.frontend, "graph") and self.frontend.graph is not None:
             self.frontend.graph.clear_edges()
         torch.cuda.empty_cache()
+
+        self.pipe.send({"is_keyframe":True, "video_idx":None,
+                        "timestamp":None, "just_initialized": False, 
+                        "end":True})
 
 
                 
