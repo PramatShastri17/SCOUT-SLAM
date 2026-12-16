@@ -28,17 +28,16 @@ cd SCOUT-SLAM
 ```
 *(If you already cloned without `--recursive`, initialize the submodules via `git submodule update --init --recursive`.)*
 
-2. **Create and activate a Conda environment**:
+2. **Create and activate the Conda environment with Python 3.12, CUDA 13.0, and GCC 12** *(installing them together in one solve prevents Conda `defaults` from pulling CUDA 13.4 + GCC 14 or dropping `python` across channels)*:
 ```bash
-conda create --name scout-slam python=3.12 -y
+conda create --name scout-slam -c "nvidia/label/cuda-13.0.1" -c conda-forge \
+  python=3.12 pip "cuda-toolkit=13.0.*" "gcc_linux-64=12.*" "gxx_linux-64=12.*" -y
 conda activate scout-slam
 ```
 
-3. **Install CUDA toolkit and PyTorch packages** *(pinning `cuda-toolkit=13.0.*` and GCC 12 avoids Conda `defaults` pulling CUDA 13.4 + GCC 14, which breaks `nvcc` on PyTorch headers)*:
+3. **Install PyTorch packages**:
 ```bash
 pip install uv
-conda install -c "nvidia/label/cuda-13.0.1" -c conda-forge "cuda-toolkit=13.0.*" "gcc_linux-64=12.*" "gxx_linux-64=12.*" -y
-conda deactivate && conda activate scout-slam
 uv pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu130
 uv pip install torch-scatter -f https://data.pyg.org/whl/torch-2.10.0+cu130.html
 uv pip install -U xformers==0.0.34 --index-url https://download.pytorch.org/whl/cu130

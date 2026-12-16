@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if ! command -v python >/dev/null 2>&1; then
+  echo "[ERROR] 'python' not found in PATH. Make sure your Conda environment is active and has python installed:" >&2
+  echo "  conda activate scout-slam" >&2
+  exit 1
+fi
+
 # Guard against GCC >= 14 with nvcc/cudafe++, which strips 'typename' in
 # PyTorch's ATen/core/List_inl.h and fails compilation.
 ACTIVE_CXX="${CXX:-c++}"
