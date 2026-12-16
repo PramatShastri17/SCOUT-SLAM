@@ -72,7 +72,7 @@ python -m pip install -r requirements.txt --no-build-isolation
 # If prebuilt wheels are unavailable for your CUDA/PyTorch combination, build from source outside this repo:
 git clone https://github.com/open-mmlab/mmcv.git ../mmcv
 cd ../mmcv
-python setup.py develop
+python -m pip install --no-build-isolation -e .
 cd ../SCOUT-SLAM
 ```
 

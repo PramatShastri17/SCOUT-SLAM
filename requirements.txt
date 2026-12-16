@@ -13,6 +13,7 @@ pyrender
 ninja
 setuptools
 timm==0.9.10
+huggingface_hub<0.26 # timm 0.9.10 requires cached_download removed in >=0.26
 plyfile==0.8.1
 tqdm
 opencv-python==4.10.0.84

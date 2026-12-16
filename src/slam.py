@@ -297,12 +297,6 @@ class SLAM:
         if not masked_render_eval and self.cfg['mapping'].get('eval_mapping_metrics', True):
             self.mapper.eval_mapping_metrics(suffix="after_refine")
 
-        # Generate a second pass of the showcase video with the final refined map and uncertainties
-        self.mapper.generate_refined_showcase_video()
-
-        # Close the online showcase video stream
-        self.mapper.close_showcase_video()
-
         ## Not used, see head comments of the function
         # self._eval_depth_all(ate_statistics, global_scale, r_a, t_a)
 
@@ -319,6 +313,14 @@ class SLAM:
             self.printer,
             fast_mode=skip_non_kf_refine or self.cfg['fast_mode'],
         )
+
+        # Generate smooth full-trajectory showcase video using the final refined static map & uncertainties
+        self.mapper.generate_refined_showcase_video(
+            traj_est=traj_est_not_align,
+            dino_feats=dino_feats,
+            feat_extractor=getattr(self.traj_filler, "feat_extractor", None),
+        )
+        self.mapper.close_showcase_video()
 
         if self.cfg["data"]["colmap"]["export"]:
             self.save_colmap_format_kf_dynrm(traj_est_not_align, dino_feats, self.cfg["data"]["colmap"]["keyframe_only"])

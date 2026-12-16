@@ -17,8 +17,10 @@ def create_gif_from_directory(directory_path, output_filename, duration=100, onl
         match = re.search(r'(\d+)\.png$', filename)
         if match:
             return int(match.group(1))
-        else:
-            return None
+        nums = re.findall(r'\d+', os.path.basename(filename))
+        if nums:
+            return int(nums[-1])
+        return -1
 
 
     if online:

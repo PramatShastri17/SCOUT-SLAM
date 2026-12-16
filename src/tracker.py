@@ -1,3 +1,4 @@
+import os
 from src.motion_filter import MotionFilter
 from src.frontend import Frontend 
 from src.backend import Backend
@@ -103,6 +104,21 @@ class Tracker:
             self.slam.stat_track_active_s.value = float(self.active_time)
             self.slam.stat_track_alloc_mb.value = float(self.peak_vram_alloc_mb)
             self.slam.stat_track_res_mb.value = float(self.peak_vram_reserved_mb)
+
+        # Persist trained LoRATrackerNet weights for offline visualization/inspection
+        # (runs after online runtime/VRAM capture, before signalling end to Mapper).
+        if (
+            getattr(self.video, "tracker_net", None) is not None
+            and getattr(self.video, "_tracker_net_trained", False)
+            and hasattr(self.slam, "save_dir")
+        ):
+            try:
+                torch.save(
+                    self.video.tracker_net.state_dict(),
+                    os.path.join(self.slam.save_dir, "tracker_lora_weight.pth"),
+                )
+            except Exception:
+                pass
 
         # Release heavy ViT backbones & frontend 4D correlation volumes BEFORE signalling end
         # so Final Global BA and 20,000-step final_refine in Mapper have maximum GPU VRAM immediately.
