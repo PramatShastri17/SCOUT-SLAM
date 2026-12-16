@@ -111,6 +111,5 @@ class Backend:
                           left_factors, t_start_loop=t_start_loop, loop=True, 
                           motion_only=motion_only, enable_wq=enable_wq)
         del graph
-        torch.cuda.empty_cache()
         return t_end - t_start_loop, n_edges
 

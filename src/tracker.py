@@ -100,5 +100,13 @@ class Tracker:
                         
         self.active_time = (time.time() - overall_start) - wait_time
 
+        # Release heavy ViT backbones & frontend 4D correlation volumes so Final Global BA
+        # and 20,000-step final_refine in Mapper have maximum GPU VRAM available.
+        self.motion_filter.metric_depth_estimator = None
+        self.motion_filter.feat_extractor = None
+        if hasattr(self.frontend, "graph") and self.frontend.graph is not None:
+            self.frontend.graph.clear_edges()
+        torch.cuda.empty_cache()
+
 
                 

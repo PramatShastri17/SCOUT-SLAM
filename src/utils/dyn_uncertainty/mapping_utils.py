@@ -41,6 +41,18 @@ GAUSSIAN_SIGMA = 1.5
 SSIM_MAX_CLIP = 0.98
 DEPTH_MAX_CLIP = 5.0
 
+_SSIM_WINDOW_CACHE = {}
+_SSIM_EPS_CACHE = {}
+_MEDIAN_POOL_CACHE = {}
+
+
+def _get_median_pool(kernel_size: int) -> MedianPool2d:
+    pool = _MEDIAN_POOL_CACHE.get(kernel_size)
+    if pool is None:
+        pool = MedianPool2d(kernel_size=kernel_size, stride=1, padding=0, same=True)
+        _MEDIAN_POOL_CACHE[kernel_size] = pool
+    return pool
+
 
 def compute_bias_factor(x: float, s: float) -> float:
     """
@@ -113,11 +125,13 @@ def compute_ssim_components(
         Tuple of (luminance, contrast, structure) components
     """
     num_channels = img1.size(-3)
-    window = create_2d_gaussian_window(window_size, num_channels)
-
-    if img1.is_cuda:
-        window = window.cuda(img1.get_device())
-    window = window.type_as(img1)
+    cache_key = (window_size, num_channels, img1.device, img1.dtype)
+    window = _SSIM_WINDOW_CACHE.get(cache_key)
+    if window is None:
+        window = create_2d_gaussian_window(window_size, num_channels).to(
+            device=img1.device, dtype=img1.dtype
+        )
+        _SSIM_WINDOW_CACHE[cache_key] = window
 
     return _ssim(img1, img2, window, window_size, num_channels)
 
@@ -174,8 +188,12 @@ def _ssim(
         - mu1_mu2
     )
 
-    # Ensure valid values
-    epsilon = torch.tensor([eps]).to(img1.device)
+    # Ensure valid values (reuse cached device scalar to avoid CPU->GPU alloc every step)
+    eps_key = (img1.device, img1.dtype, eps)
+    epsilon = _SSIM_EPS_CACHE.get(eps_key)
+    if epsilon is None:
+        epsilon = torch.tensor([eps], device=img1.device, dtype=img1.dtype)
+        _SSIM_EPS_CACHE[eps_key] = epsilon
     sigma1_sq = torch.maximum(epsilon, sigma1_sq)
     sigma2_sq = torch.maximum(epsilon, sigma2_sq)
     sigma12 = torch.sign(sigma12) * torch.minimum(
@@ -216,8 +234,10 @@ def compute_mapping_loss_components(
     ssim_fraction: float,
     uncertainty_config: dict,
     mask: Optional[torch.Tensor] = None,
-
     tracker_weight: Optional[torch.Tensor] = None,
+    cached_depth_threshold: Optional[torch.Tensor] = None,
+    cached_depth_mask: Optional[torch.Tensor] = None,
+    cached_small_depth: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compute essential components for uncertainty-aware mapping loss.
@@ -245,24 +265,23 @@ def compute_mapping_loss_components(
         mask: Optional visibility mask for loss computation [1,H,W]
 
     """
-    # Initialize median pooling for SSIM
-    median_filter = MedianPool2d(
-        kernel_size=uncertainty_config["ssim_median_filter_size"],
-        stride=1,
-        padding=0,
-        same=True,
-    )
+    # Reuse cached median pooling module for SSIM
+    median_filter = _get_median_pool(uncertainty_config["ssim_median_filter_size"])
     _, h, w = gt_img.shape
 
     # Compute RGB L1 loss with masking
     rgb_l1_loss = torch.abs(rendered_img * mask - gt_img * mask)
 
-    # Compute depth loss with adaptive thresholding
-    median_depth = ref_depth.median()
-    depth_threshold = min(10 * median_depth, 50)
-    depth_mask = ((ref_depth > 0.01) & (ref_depth < depth_threshold)).view(
-        *rendered_depth.shape
-    )
+    # Compute depth loss with adaptive thresholding (reuse precomputed per-viewpoint stats when provided)
+    if cached_depth_threshold is not None and cached_depth_mask is not None:
+        depth_threshold = cached_depth_threshold
+        depth_mask = cached_depth_mask.view(*rendered_depth.shape)
+    else:
+        median_depth = ref_depth.median()
+        depth_threshold = min(10 * median_depth, 50)
+        depth_mask = ((ref_depth > 0.01) & (ref_depth < depth_threshold)).view(
+            *rendered_depth.shape
+        )
     depth_l1_loss = (
         torch.abs(rendered_depth * depth_mask - ref_depth * depth_mask)
     )
@@ -308,9 +327,12 @@ def compute_mapping_loss_components(
         uncertainty_fast.shape,
         "bicubic",
     )
-    small_depth = resample_tensor_to_shape(
-        ref_depth.squeeze().detach(), uncertainty_fast.shape, "bicubic"
-    )
+    if cached_small_depth is not None:
+        small_depth = cached_small_depth
+    else:
+        small_depth = resample_tensor_to_shape(
+            ref_depth.squeeze().detach(), uncertainty_fast.shape, "bicubic"
+        )
     # do not penalize far away pixels
     small_depth_loss[small_depth > depth_threshold] = 0.0
 

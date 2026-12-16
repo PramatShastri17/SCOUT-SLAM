@@ -123,7 +123,7 @@ def predict_img_features(
     if extractor_model in ["dinov2_reg_small_fine", "dinov2_small_fine"]:
         features = model.get_intermediate_layers(
             image_resized,
-            n=[8, 9, 10, 11],
+            n=[11],
             reshape=True,
             return_prefix_tokens=False,
             return_class_token=False,

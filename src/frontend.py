@@ -97,7 +97,6 @@ class Frontend:
 
         # update visualization
         self.video.set_dirty(self.graph.ii.min(), self.t1)
-        torch.cuda.empty_cache()
 
     def __initialize(self):
         """ initialize the SLAM system, i.e. bootstrapping """

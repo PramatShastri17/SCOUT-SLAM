@@ -175,7 +175,6 @@ class FactorGraph:
         """ drop edges from factor graph """
         with self.video.get_lock():
             self.video.timestamp[ix] = self.video.timestamp[ix+1]
-            self.video.images[ix] = self.video.images[ix+1]
             self.video.dirty[ix] = self.video.dirty[ix+1]
             self.video.npc_dirty[ix] = self.video.npc_dirty[ix+1]
             self.video.poses[ix] = self.video.poses[ix+1]
@@ -196,7 +195,9 @@ class FactorGraph:
 
             if self.video.uncertainty_aware:
                 self.video.dino_feats[ix] = self.video.dino_feats[ix+1]
+                self.video.dino_feats_resize[ix] = self.video.dino_feats_resize[ix+1]
                 self.video.uncertainties_inv[ix] = self.video.uncertainties_inv[ix+1]
+                self.video.invalidate_mapped_uncertainty_from(ix)
 
         m = (self.ii_inac == ix) | (self.jj_inac == ix)
         self.ii_inac[self.ii_inac >= ix] -= 1
@@ -268,11 +269,11 @@ class FactorGraph:
     def update_lowmem(self, t0=None, t1=None, itrs=2, use_inactive=False, EP=1e-7, steps=8, enable_wq=True):
         """ run update operator on factor graph - reduced memory implementation """
 
-        # alternate corr implementation
+        # alternate corr implementation (slice strictly to active keyframe count t, not full buffer)
         t = self.video.counter.value
 
-        num, rig, ch, ht, wd = self.video.fmaps.shape
-        corr_op = AltCorrBlock(self.video.fmaps.view(1, num*rig, ch, ht, wd))
+        _, rig, ch, ht, wd = self.video.fmaps.shape
+        corr_op = AltCorrBlock(self.video.fmaps[:t].view(1, t * rig, ch, ht, wd))
 
         for step in range(steps):
             with torch.amp.autocast('cuda', enabled=False):

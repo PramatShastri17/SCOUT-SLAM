@@ -121,6 +121,113 @@ torch::Tensor sce_feature_warp_cuda(
     return sce_f;
 }
 
+// Indexed variant: reads directly from unique L2-normalized keyframe features [N_u, C, H, W]
+// via edge index maps (inv_ii[E], inv_jj[E]), eliminating [E, C, H, W] edge-feature allocations
+// while executing the exact same IEEE-754 operations as sce_feature_warp_kernel.
+__global__ void sce_indexed_feature_warp_kernel(
+    const torch::PackedTensorAccessor32<float,4,torch::RestrictPtrTraits> unique_feats,
+    const torch::PackedTensorAccessor32<int64_t,1,torch::RestrictPtrTraits> inv_ii,
+    const torch::PackedTensorAccessor32<int64_t,1,torch::RestrictPtrTraits> inv_jj,
+    const torch::PackedTensorAccessor32<float,4,torch::RestrictPtrTraits> grid,
+    const torch::PackedTensorAccessor32<bool,3,torch::RestrictPtrTraits> geom_valid,
+    torch::PackedTensorAccessor32<float,3,torch::RestrictPtrTraits> sce_f)
+{
+    int w = blockIdx.x * blockDim.x + threadIdx.x;
+    int h = blockIdx.y * blockDim.y + threadIdx.y;
+    int e = blockIdx.z * blockDim.z + threadIdx.z;
+
+    int E = sce_f.size(0);
+    int H = sce_f.size(1);
+    int W = sce_f.size(2);
+    int C = unique_feats.size(1);
+
+    if (e >= E || h >= H || w >= W) return;
+
+    if (!geom_valid[e][h][w]) {
+        sce_f[e][h][w] = 0.0f;
+        return;
+    }
+
+    int idx_i = (int)inv_ii[e];
+    int idx_j = (int)inv_jj[e];
+
+    float nx = grid[e][h][w][0];
+    float ny = grid[e][h][w][1];
+
+    float px = (nx + 1.0f) * (W - 1.0f) * 0.5f;
+    float py = (ny + 1.0f) * (H - 1.0f) * 0.5f;
+
+    int x0 = (int)floorf(px);
+    int y0 = (int)floorf(py);
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+
+    float dx = px - x0;
+    float dy = py - y0;
+    float wx0y0 = (1.0f - dx) * (1.0f - dy);
+    float wx1y0 = dx * (1.0f - dy);
+    float wx0y1 = (1.0f - dx) * dy;
+    float wx1y1 = dx * dy;
+
+    bool p00_valid = (x0 >= 0 && x0 < W && y0 >= 0 && y0 < H);
+    bool p10_valid = (x1 >= 0 && x1 < W && y0 >= 0 && y0 < H);
+    bool p01_valid = (x0 >= 0 && x0 < W && y1 >= 0 && y1 < H);
+    bool p11_valid = (x1 >= 0 && x1 < W && y1 >= 0 && y1 < H);
+
+    float dot_product = 0.0f;
+
+    for (int c = 0; c < C; ++c) {
+        float val_jj = 0.0f;
+        if (p00_valid) val_jj += wx0y0 * unique_feats[idx_j][c][y0][x0];
+        if (p10_valid) val_jj += wx1y0 * unique_feats[idx_j][c][y0][x1];
+        if (p01_valid) val_jj += wx0y1 * unique_feats[idx_j][c][y1][x0];
+        if (p11_valid) val_jj += wx1y1 * unique_feats[idx_j][c][y1][x1];
+
+        float val_ii = unique_feats[idx_i][c][h][w];
+        dot_product += val_ii * val_jj;
+    }
+
+    if (dot_product < 0.0f) dot_product = 0.0f;
+    if (dot_product > 1.0f) dot_product = 1.0f;
+    if (dot_product < 0.50f) dot_product = 0.0f;
+
+    sce_f[e][h][w] = 1.0f - dot_product;
+}
+
+torch::Tensor sce_indexed_feature_warp_cuda(
+    torch::Tensor unique_feats,
+    torch::Tensor inv_ii,
+    torch::Tensor inv_jj,
+    torch::Tensor grid,
+    torch::Tensor geom_valid)
+{
+    unique_feats = unique_feats.contiguous();
+    inv_ii = inv_ii.to(torch::kInt64).contiguous();
+    inv_jj = inv_jj.to(torch::kInt64).contiguous();
+    grid = grid.contiguous();
+    geom_valid = geom_valid.contiguous();
+
+    int E = grid.size(0);
+    int H = grid.size(1);
+    int W = grid.size(2);
+
+    auto sce_f = torch::zeros({E, H, W}, grid.options());
+
+    dim3 blocks((W + 15) / 16, (H + 15) / 16, E);
+    dim3 threads(16, 16, 1);
+
+    sce_indexed_feature_warp_kernel<<<blocks, threads>>>(
+        unique_feats.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+        inv_ii.packed_accessor32<int64_t,1,torch::RestrictPtrTraits>(),
+        inv_jj.packed_accessor32<int64_t,1,torch::RestrictPtrTraits>(),
+        grid.packed_accessor32<float,4,torch::RestrictPtrTraits>(),
+        geom_valid.packed_accessor32<bool,3,torch::RestrictPtrTraits>(),
+        sce_f.packed_accessor32<float,3,torch::RestrictPtrTraits>()
+    );
+
+    return sce_f;
+}
+
 // Forward declaration for the function defined in mfc_warping.cu
 std::vector<torch::Tensor> sce_warp_cuda(
     torch::Tensor depth,
@@ -255,6 +362,7 @@ torch::Tensor sce_feature_warp_full_res_cuda(
 // Bind to Python via PyBind11
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sce_feature_warp", &sce_feature_warp_cuda, "Fused SCE Feature Warping and Dot Product (CUDA)");
+    m.def("sce_indexed_feature_warp", &sce_indexed_feature_warp_cuda, "Zero-Expansion Indexed SCE Feature Warping (CUDA)");
     m.def("sce_feature_warp_full_res", &sce_feature_warp_full_res_cuda, "Fused Full-Resolution SCE Mask (CUDA)");
     m.def("sce_warp", &sce_warp_cuda, "SCE Coordinate Warping (CUDA)");
 }

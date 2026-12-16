@@ -116,20 +116,26 @@ def get_loss_mapping(config, image, depth, viewpoint, initialization=False):
 def get_loss_mapping_rgbd(config, image, depth, viewpoint):
     alpha = config["Training"]["alpha"] if "alpha" in config["Training"] else 0.95
     rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
-    gt_image = viewpoint.original_image.cuda()
-    _, h, w = gt_image.shape
-    mask_shape = (1, h, w)
+    dev = image.device
+    gt_image = viewpoint.original_image
+    if gt_image.device != dev:
+        gt_image = gt_image.to(device=dev)
+        viewpoint.original_image = gt_image
 
-    gt_depth = torch.from_numpy(viewpoint.depth).to(
-        dtype=torch.float32, device=image.device
-    )[
-        None
-    ]
+    if hasattr(viewpoint, "get_cached_ref_depth"):
+        gt_depth, _, _ = viewpoint.get_cached_ref_depth(dev)
+        rgb_pixel_mask = viewpoint.get_cached_rgb_mask(rgb_boundary_threshold, dev)
+    else:
+        _, h, w = gt_image.shape
+        rgb_pixel_mask = (gt_image.sum(dim=0) > rgb_boundary_threshold).view(1, h, w)
+        gt_depth = torch.from_numpy(viewpoint.depth).to(
+            dtype=torch.float32, device=dev
+        )[None]
+
     loss = 0
     if config["Training"]["ssim_loss"]:
         ssim_loss = 1.0 - ssim(image, gt_image)
 
-    rgb_pixel_mask = (gt_image.sum(dim=0) > rgb_boundary_threshold).view(*mask_shape)
     l1_rgb = torch.abs(image * rgb_pixel_mask - gt_image * rgb_pixel_mask)
     if config["Training"]["ssim_loss"]:
         hyperparameter = config["opt_params"]["lambda_dssim"]
@@ -188,23 +194,44 @@ def get_loss_mapping_uncertainty(
     alpha = config["Training"].get("alpha", 0.95)
     rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
     
-    # Get reference data
-    gt_img = viewpoint.original_image.cuda()
-    ref_depth = torch.from_numpy(viewpoint.depth).to(
-        dtype=torch.float32, device=rendered_img.device
-    )[None]
-
-    # Create valid pixel mask
+    # Get reference data (reuse cached GPU depth & RGB mask tensors per viewpoint)
+    dev = rendered_img.device
+    gt_img = viewpoint.original_image
+    if gt_img.device != dev:
+        gt_img = gt_img.to(device=dev)
+        viewpoint.original_image = gt_img
     _, h, w = gt_img.shape
     mask_shape = (1, h, w)
-    rgb_pixel_mask = (gt_img.sum(dim=0) > rgb_boundary_threshold).view(*mask_shape)
+
+    if hasattr(viewpoint, "get_cached_ref_depth"):
+        ref_depth, cached_d_th, cached_d_mask = viewpoint.get_cached_ref_depth(dev)
+        rgb_pixel_mask = viewpoint.get_cached_rgb_mask(rgb_boundary_threshold, dev)
+    else:
+        ref_depth = torch.from_numpy(viewpoint.depth).to(
+            dtype=torch.float32, device=dev
+        )[None]
+        cached_d_th, cached_d_mask = None, None
+        rgb_pixel_mask = (gt_img.sum(dim=0) > rgb_boundary_threshold).view(*mask_shape)
 
     # Compute SSIM loss if enabled
     ssim_loss = 1.0 - ssim(rendered_img, gt_img) if config["Training"]["ssim_loss"] else 0.0
 
     # Note: uncertainty_network takes DINOv2 features and outputs the mapping uncertainty.
-    features = viewpoint.features.to(device=rendered_img.device)
+    features = viewpoint.features
+    if features.device != dev:
+        features = features.to(device=dev)
+        viewpoint.features = features
     u_fast, _ = uncertainty_network(features)
+
+    cached_small_d = None
+    if hasattr(viewpoint, "_cached_small_depth"):
+        u_shape = tuple(u_fast.shape)
+        cached_small_d = viewpoint._cached_small_depth.get(u_shape)
+        if cached_small_d is None:
+            cached_small_d = map_utils.resample_tensor_to_shape(
+                ref_depth.squeeze().detach(), u_fast.shape, "bicubic"
+            )
+            viewpoint._cached_small_depth[u_shape] = cached_small_d
 
     # Compute scaled tracking weight (W) to use as the Adaptive Bayesian Prior penalty
     tracker_weight = None
@@ -228,6 +255,9 @@ def get_loss_mapping_uncertainty(
         uncertainty_config=config["uncertainty_params"],
         mask=rgb_pixel_mask,
         tracker_weight=tracker_weight,
+        cached_depth_threshold=cached_d_th,
+        cached_depth_mask=cached_d_mask,
+        cached_small_depth=cached_small_d,
     )
 
     # Combine RGB losses

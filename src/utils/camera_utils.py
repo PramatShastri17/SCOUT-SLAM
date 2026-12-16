@@ -51,6 +51,12 @@ class Camera(nn.Module):
         self.T_gt = gt_T[:3, 3]
 
         self.original_image = color
+        self._depth = None
+        self._cached_ref_depth = None
+        self._cached_depth_threshold = None
+        self._cached_depth_mask = None
+        self._cached_small_depth = {}
+        self._cached_rgb_mask = {}
         self.depth = depth
         self.grad_mask = None
 
@@ -135,6 +141,53 @@ class Camera(nn.Module):
         )
 
     @property
+    def depth(self):
+        return self._depth
+
+    @depth.setter
+    def depth(self, val):
+        self._depth = val
+        self._cached_ref_depth = None
+        self._cached_depth_threshold = None
+        self._cached_depth_mask = None
+        self._cached_small_depth = {}
+
+    def get_cached_ref_depth(self, device):
+        if self._cached_ref_depth is None or self._cached_ref_depth.device != device:
+            if isinstance(self._depth, torch.Tensor):
+                ref_d = self._depth.to(dtype=torch.float32, device=device)
+                self._cached_ref_depth = ref_d[None] if ref_d.ndim == 2 else ref_d
+            else:
+                self._cached_ref_depth = torch.from_numpy(self._depth).to(
+                    dtype=torch.float32, device=device
+                )[None]
+            self._cached_depth_threshold = torch.clamp_max(
+                10.0 * self._cached_ref_depth.median(), 50.0
+            )
+            self._cached_depth_mask = (self._cached_ref_depth > 0.01) & (
+                self._cached_ref_depth < self._cached_depth_threshold
+            )
+            self._cached_small_depth = {}
+        return (
+            self._cached_ref_depth,
+            self._cached_depth_threshold,
+            self._cached_depth_mask,
+        )
+
+    def get_cached_rgb_mask(self, threshold: float, device):
+        key = (float(threshold), device)
+        mask = self._cached_rgb_mask.get(key)
+        if mask is None:
+            gt = self.original_image
+            if gt.device != device:
+                gt = gt.to(device=device)
+                self.original_image = gt
+            _, h, w = gt.shape
+            mask = (gt.sum(dim=0) > threshold).view(1, h, w)
+            self._cached_rgb_mask[key] = mask
+        return mask
+
+    @property
     def world_view_transform(self):
         return getWorld2View2(self.R, self.T).transpose(0, 1)
 
@@ -167,21 +220,24 @@ class Camera(nn.Module):
         row, col = 32, 32
         multiplier = edge_threshold
         _, h, w = self.original_image.shape
-        for r in range(row):
-            for c in range(col):
-                block = img_grad_intensity[
-                    :,
-                    r * int(h / row) : (r + 1) * int(h / row),
-                    c * int(w / col) : (c + 1) * int(w / col),
-                ]
-                th_median = block.median()
-                block[block > (th_median * multiplier)] = 1
-                block[block <= (th_median * multiplier)] = 0
+        bh = int(h / row)
+        bw = int(w / col)
+        if bh > 0 and bw > 0:
+            sub = img_grad_intensity[:, : row * bh, : col * bw]
+            blocks = (
+                sub.view(1, row, bh, col, bw)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(1, row, col, bh * bw)
+            )
+            th = (blocks.median(dim=-1).values * multiplier).unsqueeze(2).unsqueeze(4)
+            sub_view = sub.view(1, row, bh, col, bw)
+            sub_view.copy_((sub_view > th).to(sub.dtype))
         self.grad_mask = img_grad_intensity
 
     def clean(self):
         self.original_image = None
         self.depth = None
+        self._cached_rgb_mask = {}
         self.grad_mask = None
 
         self.cam_rot_delta = None

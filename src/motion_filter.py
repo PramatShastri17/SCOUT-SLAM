@@ -76,11 +76,25 @@ class MotionFilter:
             net, inp = self.__context_encoder(inputs[:,[0]])
             self.net, self.inp, self.fmap = net, inp, gmap
             if self.use_metric_depth:
-                mono_depth = predict_metric_depth(self.metric_depth_estimator,tstamp,image,self.cfg,self.device)
+                mono_depth = predict_metric_depth(
+                    self.metric_depth_estimator,
+                    tstamp,
+                    image,
+                    self.cfg,
+                    self.device,
+                    save_depth=(not self.video.metric_depth_reg),
+                )
             else:
                 mono_depth = None
             if self.uncertainty_aware:
-                dino_features = predict_img_features(self.feat_extractor,tstamp,image,self.cfg,self.device)
+                dino_features = predict_img_features(
+                    self.feat_extractor,
+                    tstamp,
+                    image,
+                    self.cfg,
+                    self.device,
+                    save_feat=False,
+                )
             else:
                 dino_features = None
                 if self.cfg['mapping']["uncertainty_params"]['activate']:
@@ -108,11 +122,25 @@ class MotionFilter:
                 net, inp = self.__context_encoder(inputs[:,[0]])
                 self.net, self.inp, self.fmap = net, inp, gmap
                 if self.use_metric_depth:
-                    mono_depth = predict_metric_depth(self.metric_depth_estimator,tstamp,image,self.cfg,self.device)
+                    mono_depth = predict_metric_depth(
+                        self.metric_depth_estimator,
+                        tstamp,
+                        image,
+                        self.cfg,
+                        self.device,
+                        save_depth=(not self.video.metric_depth_reg),
+                    )
                 else:
                     mono_depth = None
                 if self.uncertainty_aware:
-                    dino_features = predict_img_features(self.feat_extractor,tstamp,image,self.cfg,self.device)
+                    dino_features = predict_img_features(
+                        self.feat_extractor,
+                        tstamp,
+                        image,
+                        self.cfg,
+                        self.device,
+                        save_feat=False,
+                    )
                 else:
                     dino_features = None
                     if self.cfg['mapping']["uncertainty_params"]['activate']:
