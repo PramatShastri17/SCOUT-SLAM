@@ -1936,9 +1936,16 @@ class Mapper(object):
                 c = self.frame_reader.get_color_full_resol(f_idx)
             else:
                 c = self.frame_reader.get_color(f_idx)
-            rgb = (
-                np.clip(c.squeeze(0).permute(1, 2, 0).detach().cpu().numpy(), 0.0, 1.0) * 255.0
-            ).astype(np.uint8)
+            rgb = np.ascontiguousarray(
+                (
+                    np.clip(
+                        c.squeeze(0).permute(1, 2, 0).contiguous().detach().cpu().numpy(),
+                        0.0,
+                        1.0,
+                    )
+                    * 255.0
+                ).astype(np.uint8)
+            )
             return c, rgb
 
         sample_c, _ = _load_gt_color(frame_list[0])
@@ -2065,12 +2072,16 @@ class Mapper(object):
             w2c_t = torch.from_numpy(np.linalg.inv(c2w)).float().to(self.device)
             ego_camera.update_RT(w2c_t[:3, :3], w2c_t[:3, 3])
             render_pkg = render(ego_camera, self.gaussians, self.pipeline_params, self.background)
-            rend_rgb = (
-                np.clip(
-                    render_pkg["render"].detach().cpu().permute(1, 2, 0).numpy(), 0.0, 1.0
-                )
-                * 255.0
-            ).astype(np.uint8)
+            rend_rgb = np.ascontiguousarray(
+                (
+                    np.clip(
+                        render_pkg["render"].detach().permute(1, 2, 0).contiguous().cpu().numpy(),
+                        0.0,
+                        1.0,
+                    )
+                    * 255.0
+                ).astype(np.uint8)
+            )
             rend_depth = render_pkg["depth"].detach().squeeze().cpu().numpy()
 
             # EMA-smoothed 3rd-person Chase Camera render + 3D overlays + minimap
@@ -2078,12 +2089,16 @@ class Mapper(object):
             spec_w2c_t = torch.from_numpy(spec_w2c).float().to(self.device)
             spectator_camera.update_RT(spec_w2c_t[:3, :3], spec_w2c_t[:3, 3])
             spec_pkg = render(spectator_camera, self.gaussians, self.pipeline_params, self.background)
-            spec_rgb = (
-                np.clip(
-                    spec_pkg["render"].detach().cpu().permute(1, 2, 0).numpy(), 0.0, 1.0
-                )
-                * 255.0
-            ).astype(np.uint8)
+            spec_rgb = np.ascontiguousarray(
+                (
+                    np.clip(
+                        spec_pkg["render"].detach().permute(1, 2, 0).contiguous().cpu().numpy(),
+                        0.0,
+                        1.0,
+                    )
+                    * 255.0
+                ).astype(np.uint8)
+            )
 
             past_kf_count = int(np.searchsorted(kf_ts_arr, f_idx, side="right"))
             draw_3d_overlays(

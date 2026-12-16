@@ -314,6 +314,14 @@ class SLAM:
             fast_mode=skip_non_kf_refine or self.cfg['fast_mode'],
         )
 
+        self.mapper.gaussians.save_ply(f"{self.save_dir}/final_gs.ply")
+
+        if self.cfg["mapping"]["uncertainty_params"]["activate"]:
+            torch.save(
+                self.mapper.uncer_network.state_dict(),
+                self.save_dir + "/uncertainty_mlp_weight.pth",
+            )
+
         # Generate smooth full-trajectory showcase video using the final refined static map & uncertainties
         self.mapper.generate_refined_showcase_video(
             traj_est=traj_est_not_align,
@@ -324,14 +332,6 @@ class SLAM:
 
         if self.cfg["data"]["colmap"]["export"]:
             self.save_colmap_format_kf_dynrm(traj_est_not_align, dino_feats, self.cfg["data"]["colmap"]["keyframe_only"])
-
-        self.mapper.gaussians.save_ply(f"{self.save_dir}/final_gs.ply")
-
-        if self.cfg["mapping"]["uncertainty_params"]["activate"]:
-            torch.save(
-                self.mapper.uncer_network.state_dict(),
-                self.save_dir + "/uncertainty_mlp_weight.pth",
-            )
 
         self.printer.print("Metrics Evaluation Done!", FontColor.EVAL)
 

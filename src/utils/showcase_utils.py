@@ -273,7 +273,7 @@ def draw_3d_overlays(
                 thickness=1,
                 aspect=cam_aspect,
             )
-        cv2.addWeighted(overlay, 0.36, canvas_rgb, 0.64, 0.0, dst=canvas_rgb)
+        canvas_rgb[:] = cv2.addWeighted(overlay, 0.36, canvas_rgb, 0.64, 0.0)
 
     # 2. Time-colored trajectory ribbon with dark casing for contrast on any background
     n_pts = len(traj_pts_so_far)
@@ -391,7 +391,7 @@ class TopDownMiniMap:
         # Translucent dark card
         roi = canvas_rgb[y0 : y0 + s, x0 : x0 + s]
         bg = np.full_like(roi, (14, 17, 24), dtype=np.uint8)
-        cv2.addWeighted(bg, 0.78, roi, 0.22, 0.0, dst=roi)
+        roi[:] = cv2.addWeighted(bg, 0.78, roi, 0.22, 0.0)
         cv2.rectangle(canvas_rgb, (x0, y0), (x0 + s - 1, y0 + s - 1), BORDER_COLOR, 1, cv2.LINE_AA)
 
         # Header
@@ -520,7 +520,7 @@ def draw_pill_badge(
 
     roi = img[by0:by1, bx0:bx1]
     dark = np.full_like(roi, (12, 14, 20), dtype=np.uint8)
-    cv2.addWeighted(dark, 0.76, roi, 0.24, 0.0, dst=roi)
+    roi[:] = cv2.addWeighted(dark, 0.76, roi, 0.24, 0.0)
     cv2.rectangle(img, (bx0, by0), (bx1, by1), BORDER_COLOR, 1, cv2.LINE_AA)
     cy = (by0 + by1) // 2
     cv2.circle(img, (bx0 + pad_x + 3, cy), 4, accent, -1, cv2.LINE_AA)
