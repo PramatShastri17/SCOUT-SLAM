@@ -186,6 +186,10 @@ Each run writes its outputs to `{output}/{scene}/`:
     ```
 - **Runtime (FPS / Latency) & Peak GPU VRAM**:
   - Automatically logged to `{save_dir}/fps_stats.txt`, reporting online **`Overall FPS`**, **`ms/frame`**, **`Tracking FPS` (`ms/KF`)**, **`Mapping FPS` (`ms/KF`)**, per-process and combined **Peak Allocated / Reserved VRAM**, and offline Global BA / 20k refinement timings.
+  - Consolidate per-scene and per-dataset FPS, per-frame latency, and VRAM tables/CSVs across `./output`:
+    ```bash
+    python scripts_run/summarize_fps_stats.py
+    ```
   - For headless benchmarking, set `gui: False` and `online_plotting: False` in [configs/wildgs_slam.yaml](configs/wildgs_slam.yaml).
 
 ---
