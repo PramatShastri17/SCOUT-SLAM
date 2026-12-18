@@ -180,6 +180,10 @@ Each run writes its outputs to `{output}/{scene}/`:
     ```
 - **Static Map & Rendering Quality (PSNR / SSIM / LPIPS)**:
   - Keyframe rendering metrics are saved to `{save_dir}/mapping_metrics_before_refine.csv` and `{save_dir}/mapping_metrics_after_refine.csv`, alongside `{save_dir}/final_gs.ply`, `{save_dir}/showcase_video.mp4`, and rendered plots under `{save_dir}/plots_after_refine/`.
+  - Consolidate PSNR / SSIM / LPIPS across all evaluated scenes per dataset in `./output`:
+    ```bash
+    python scripts_run/summarize_mapping_eval.py
+    ```
   - For Novel View Synthesis evaluation on Wild-SLAM Mocap:
     ```bash
     python eval_map/nvs_wild_slam.py

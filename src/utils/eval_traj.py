@@ -61,6 +61,8 @@ def align_full_traj(traj_est_full,stream,printer):
     traj_ref = []
     traj_est = []
     for i in range(len(stream.poses)):
+        if stream.poses[i] is None:
+            continue
         val = stream.poses[i].sum()
         if np.isnan(val) or np.isinf(val):
             printer.print(f'Nan or Inf found in gt poses, skipping {i}th pose!',FontColor.INFO)
@@ -174,7 +176,7 @@ def full_traj_eval(traj_filler, mapper, plot_parent_dir, plot_name, stream, logg
     save_traj(traj_est_not_align,f'{plot_parent_dir}/est_poses_full.txt')
 
 
-    if isinstance(stream, RGB_NoPose):
+    if isinstance(stream, RGB_NoPose) or getattr(stream, "poses", None) is None or len(stream.poses) == 0:
         # We don't have GT pose to evaluate
         return traj_est_not_align, None, None, dino_feats
 

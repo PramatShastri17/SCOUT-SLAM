@@ -222,7 +222,7 @@ class SLAM:
             and self.cfg["mapping"]["eval_before_final_ba"]
         ):
             self.video.save_video(f"{self.save_dir}/video.npz")
-            if not isinstance(self.stream, RGB_NoPose):
+            if not isinstance(self.stream, RGB_NoPose) and getattr(self.stream, "poses", None) is not None:
                 try:
                     ate_statistics, global_scale, r_a, t_a = kf_traj_eval(
                         f"{self.save_dir}/video.npz",
@@ -251,7 +251,7 @@ class SLAM:
             final_ba_time = time.time() - t_ba0
 
         self.video.save_video(f"{self.save_dir}/video.npz")
-        if not isinstance(self.stream, RGB_NoPose):
+        if not isinstance(self.stream, RGB_NoPose) and getattr(self.stream, "poses", None) is not None:
             try:
                 ate_statistics, global_scale, r_a, t_a = kf_traj_eval(
                     f"{self.save_dir}/video.npz",
