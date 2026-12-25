@@ -197,6 +197,9 @@ class FactorGraph:
                 self.video.dino_feats[ix] = self.video.dino_feats[ix+1]
                 self.video.dino_feats_resize[ix] = self.video.dino_feats_resize[ix+1]
                 self.video.uncertainties_inv[ix] = self.video.uncertainties_inv[ix+1]
+                if hasattr(self.video, "geom_uncertainty_labels"):
+                    self.video.geom_uncertainty_labels[ix] = self.video.geom_uncertainty_labels[ix+1]
+                    self.video.geom_uncertainty_labels[ix+1].fill_(-1.0)
                 self.video.invalidate_mapped_uncertainty_from(ix)
 
         m = (self.ii_inac == ix) | (self.jj_inac == ix)

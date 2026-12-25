@@ -235,7 +235,8 @@ def get_loss_mapping_uncertainty(
 
     # Compute scaled tracking weight (W) to use as the Adaptive Bayesian Prior penalty
     tracker_weight = None
-    if geom_label is not None:
+    use_spatial_prior = config["uncertainty_params"].get("use_spatial_prior", True)
+    if geom_label is not None and use_spatial_prior:
         m_scale = 45.0
         c_scale = 35.5
         u_final_scaled = torch.clamp(m_scale * geom_label - c_scale, min=0.1)
@@ -306,14 +307,14 @@ def get_loss_mapping_uncertainty(
         )
 
     # Experience Replay Distillation: align mapper with geometric pseudo-labels from tracker
-    if geom_label is not None:
+    distill_mult = config["uncertainty_params"].get("distill_mult", 0.0)
+    if geom_label is not None and distill_mult > 0.0:
         geom_label_resized = F.interpolate(
             geom_label.unsqueeze(0).unsqueeze(0),
             size=u_fast.shape,
             mode='bilinear',
             align_corners=False,
         ).squeeze(0).squeeze(0)
-        distill_mult = config["uncertainty_params"].get("distill_mult", 0.01)
         
         # Z-Score Distillation: Normalize both to mean=0, std=1 before L1.
         # This forces the Mapper to learn the Tracker's geometric *contrast* pattern
@@ -323,16 +324,19 @@ def get_loss_mapping_uncertainty(
         u_fast_norm = (u_fast - u_fast.mean()) / u_fast.std().clamp(min=0.1)
         geom_label_norm = (geom_label_resized - geom_label_resized.mean()) / geom_label_resized.std().clamp(min=0.1)
         
+        if tracker_weight is None:
+            u_s = torch.clamp(45.0 * geom_label - 35.5, min=0.1)
+            tw = torch.clamp(0.5 / (u_s**2 + 1e-6), min=0.01, max=1.0)
+        else:
+            tw = tracker_weight
         tracker_weight_resized = F.interpolate(
-            tracker_weight.unsqueeze(0).unsqueeze(0),
+            tw.unsqueeze(0).unsqueeze(0),
             size=u_fast.shape,
             mode='bilinear',
             align_corners=False,
         ).squeeze(0).squeeze(0)
         
         distill_loss = (tracker_weight_resized.detach() * (u_fast_norm - geom_label_norm.detach()).abs()).mean()
-        # print("distill_loss", distill_loss.item(), "total_loss", total_loss.item())
-
         total_loss = total_loss + distill_mult * distill_loss
         
     return u_fast, total_loss

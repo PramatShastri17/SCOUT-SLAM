@@ -77,6 +77,7 @@ mapping:
     reg_mult: 0.5
     ssim_mult: 0.5
     uncer_depth_mult: 0.2
+    use_spatial_prior: True
     distill_mult: 0.00
     gamma: 2.0
     residual_gate_alpha: 0.6

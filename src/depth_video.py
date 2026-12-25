@@ -46,6 +46,8 @@ class DepthVideo:
         self.munet_version = Value('i', 0)
         self._last_mapped_munet_ver = Value('i', -1)
         self._mapped_uncer_upto = Value('i', 0)
+        self._is_initialized = Value('i', 0)
+        self._is_initialized_fully = Value('i', 0)
 
         # whether the valid_depth_mask is calculated/updated, if dirty, not updated, otherwise, updated
         self.dirty = torch.zeros(buffer, device=self.device, dtype=torch.bool).share_memory_() 
@@ -127,6 +129,22 @@ class DepthVideo:
             self.dino_feats = None
             self.dino_feats_resize = None
 
+    @property
+    def is_initialized(self) -> bool:
+        return bool(self._is_initialized.value)
+
+    @is_initialized.setter
+    def is_initialized(self, val: bool) -> None:
+        self._is_initialized.value = 1 if val else 0
+
+    @property
+    def is_initialized_fully(self) -> bool:
+        return bool(self._is_initialized_fully.value)
+
+    @is_initialized_fully.setter
+    def is_initialized_fully(self, val: bool) -> None:
+        self._is_initialized_fully.value = 1 if val else 0
+
     def get_lock(self):
         return self.counter.get_lock()
 
@@ -180,6 +198,8 @@ class DepthVideo:
 
         if len(item) > 9 and item[9] is not None:
             self.dino_feats[index] = item[9].cpu()
+            if hasattr(self, "geom_uncertainty_labels"):
+                self.geom_uncertainty_labels[index] = -1.0
 
             if len(item[9].shape) == 3:
                 self.dino_feats_resize[index] = F.interpolate(item[9].permute(2,0,1).unsqueeze(0),
