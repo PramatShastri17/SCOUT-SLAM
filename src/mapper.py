@@ -448,6 +448,28 @@ class Mapper(object):
             torch.optim.Adam(opt_params) if len(opt_params) > 0 else None
         )
 
+    def _get_spatial_prior_weight(
+        self, kf_idx: int, require_mature: bool = True
+    ) -> Optional[torch.Tensor]:
+        """Fetch mature Tracker static weight W in [0.01, 1.0] for Spatially Adaptive Prior."""
+        if not self.uncertainty_aware:
+            return None
+        uncer_cfg = self.config["mapping"]["uncertainty_params"]
+        if not uncer_cfg.get("use_spatial_prior", True):
+            return None
+        geom_weights = getattr(self.video, "geom_uncertainty_weights", None)
+        if geom_weights is None or kf_idx < 0 or kf_idx >= geom_weights.shape[0]:
+            return None
+        if require_mature:
+            maturity_gating = int(uncer_cfg.get("maturity_gating", 25))
+            is_mature = kf_idx < (self.video.counter.value - maturity_gating)
+            if not (is_mature and getattr(self.video, "is_initialized_fully", False)):
+                return None
+        w = geom_weights[kf_idx]
+        if float(w[0, 0].item()) < 0.0:
+            return None
+        return w.detach().clone()
+
     @torch.no_grad()
     def _compute_static_weight(self, video_idx: int, viewpoint: Camera) -> torch.Tensor:
         target_shape = (viewpoint.image_height, viewpoint.image_width)
@@ -1410,6 +1432,9 @@ class Mapper(object):
                     train_frac,
                     ssim_frac,
                     initialization=True,
+                    tracker_weight=self._get_spatial_prior_weight(
+                        viewpoint.uid, require_mature=False
+                    ),
                 )
 
                 stride = self.config["mapping"]["uncertainty_params"]["reg_stride"]
@@ -1573,6 +1598,11 @@ class Mapper(object):
                 if (self.uncertainty_aware and (train_munet or final_refine))
                 else None
             )
+            prior_w = (
+                self._get_spatial_prior_weight(kf_idx, require_mature=not final_refine)
+                if (self.uncertainty_aware and train_munet and not final_refine)
+                else None
+            )
             _, loss_mapping = get_loss_octree_mapping(
                 self.config["mapping"],
                 render_pkg,
@@ -1584,6 +1614,7 @@ class Mapper(object):
                 freeze_uncertainty=(final_refine or not train_munet),
                 cached_weights=cached_weights_map.get(kf_idx) if final_refine else None,
                 cached_ref_depth=self.depth_dict.get(kf_idx) if final_refine else None,
+                tracker_weight=prior_w,
             )
 
             # DINO variance regularization every 5th iter (online mapping only; MUNet is frozen in final_refine)
@@ -1744,6 +1775,9 @@ class Mapper(object):
                     self.uncer_network,
                     train_frac,
                     ssim_frac,
+                    tracker_weight=self._get_spatial_prior_weight(
+                        viewpoint_kf_idx_stack[cam_idx], require_mature=True
+                    ),
                 )
                 loss_mapping += current_loss_mapping
 
@@ -1968,6 +2002,9 @@ class Mapper(object):
                     self.uncer_network,
                     train_frac,
                     ssim_frac,
+                    tracker_weight=self._get_spatial_prior_weight(
+                        random_viewpoint_kf_idx_stack[rand_idx], require_mature=False
+                    ),
                 )
                 loss_mapping += loss_mapping_this_frame
 

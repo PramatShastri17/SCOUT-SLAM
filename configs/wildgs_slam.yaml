@@ -90,6 +90,10 @@ mapping:
     reg_mult: 0.5
     ssim_mult: 0.5
     uncer_depth_mult: 0.2
+    use_spatial_prior: True
+    gamma: 2.0
+    residual_gate_alpha: 0.6
+    maturity_gating: 25
     lr: 0.0004
     weight_decay: 0.00001
 

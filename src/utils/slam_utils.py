@@ -156,6 +156,7 @@ def get_loss_mapping_uncertainty(
     ssim_frac: float,
     initialization: bool = False,
     freeze_uncertainty_loss: bool = False,
+    tracker_weight: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Compute mapping loss with uncertainty estimation for SLAM system.
     
@@ -206,6 +207,7 @@ def get_loss_mapping_uncertainty(
     u_fast, _ = uncertainty_network(features)
 
     # Compute mapping losses with uncertainty
+    use_prior = config["uncertainty_params"].get("use_spatial_prior", True)
     uncer_loss, uncer_resized, l1_rgb, l1_depth = map_utils.compute_mapping_loss_components(
         gt_img,
         rendered_img,
@@ -218,6 +220,7 @@ def get_loss_mapping_uncertainty(
         ssim_fraction=ssim_frac,
         uncertainty_config=config["uncertainty_params"],
         mask=rgb_pixel_mask,
+        tracker_weight=tracker_weight if use_prior else None,
     )
 
     # Combine RGB losses
@@ -279,6 +282,7 @@ def get_loss_octree_mapping(
     freeze_uncertainty: bool = False,
     cached_weights: Optional[Tensor] = None,
     cached_ref_depth: Optional[Tensor] = None,
+    tracker_weight: Optional[Tensor] = None,
 ) -> Tuple[Optional[Tensor], Tensor]:
     """Compute octree mapping loss using pure textbook NLL on 3D feature + asymmetric free-space residuals."""
     raw_render = render_pkg["render"]
@@ -365,11 +369,36 @@ def get_loss_octree_mapping(
             map_utils.resample_tensor_to_shape(stale_ghost_in_front.float(), u_proc.shape) > 0.25
         )
 
-        # Pure textbook NLL on [0, 5.0] 3D feature + SSIM residual, masked on unmapped or stale-ghost pixels
-        uncer_loss = r_target / (u_proc ** 2) + torch.log(u_proc)
-        uncer_loss = torch.where(
-            (tot_op_small < 0.7) | stale_small, torch.zeros_like(uncer_loss), uncer_loss
-        )
+        # Spatially Adaptive Prior from mature LoRA-TUA geometric weights
+        w_resampled = None
+        gamma = float(uncer_cfg.get("gamma", 2.0))
+        if tracker_weight is not None and uncer_cfg.get("use_spatial_prior", True):
+            w_resampled = map_utils.resample_tensor_to_shape(
+                tracker_weight.detach().to(device), u_proc.shape, "bilinear"
+            )
+            alpha_gate = float(uncer_cfg.get("residual_gate_alpha", 0.6))
+            residual_gate = torch.exp(-alpha_gate * r_target)
+            log_sigma_weight = 0.98 + gamma * w_resampled * residual_gate
+        else:
+            log_sigma_weight = 1.0
+
+        # NLL on [0, 5.0] 3D feature + SSIM residual with spatially adaptive log(u) penalty
+        uncer_loss = r_target / (u_proc ** 2) + log_sigma_weight * torch.log(u_proc)
+        invalid_map = (tot_op_small < 0.7) | stale_small
+        if w_resampled is not None:
+            # Break unmapped-hole deadlock: where octree has no surfels yet (tot_op < 0.7)
+            # but Tracker multi-view geometry proved static (W > 0.5), pull u_map down so
+            # subsequent keyframes / backfill can fuse static surfels into the hole.
+            hole_prior = torch.where(
+                (w_resampled > 0.5) & (~stale_small),
+                0.5 * gamma * w_resampled * torch.log(u_proc),
+                torch.zeros_like(uncer_loss),
+            )
+            uncer_loss = torch.where(invalid_map, hole_prior, uncer_loss)
+        else:
+            uncer_loss = torch.where(
+                invalid_map, torch.zeros_like(uncer_loss), uncer_loss
+            )
         total_loss = uncer_loss.mean()
 
     if polish_rgb:

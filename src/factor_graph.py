@@ -196,7 +196,12 @@ class FactorGraph:
 
             if self.video.uncertainty_aware:
                 self.video.dino_feats[ix] = self.video.dino_feats[ix+1]
+                self.video.dino_feats_resize[ix] = self.video.dino_feats_resize[ix+1]
                 self.video.uncertainties_inv[ix] = self.video.uncertainties_inv[ix+1]
+                self.video.mapping_uncertainties_inv[ix] = self.video.mapping_uncertainties_inv[ix+1]
+                if hasattr(self.video, "geom_uncertainty_weights"):
+                    self.video.geom_uncertainty_weights[ix] = self.video.geom_uncertainty_weights[ix+1]
+                    self.video.geom_uncertainty_weights[ix+1].fill_(-1.0)
 
         m = (self.ii_inac == ix) | (self.jj_inac == ix)
         self.ii_inac[self.ii_inac >= ix] -= 1

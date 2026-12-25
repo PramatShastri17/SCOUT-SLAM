@@ -28,6 +28,8 @@ class DepthVideo:
         self.counter = Value('i', 0) # current keyframe count
         self.uncer_lock = Lock()
         self.munet_version = Value('i', 0)
+        self._is_initialized = Value('i', 0)
+        self._is_initialized_fully = Value('i', 0)
         buffer = cfg['tracking']['buffer']
         self.printer = printer
         self.metric_depth_reg = cfg['tracking']['backend']['metric_depth_reg'] and cfg['tracking'].get('use_metric_depth', True)
@@ -85,6 +87,7 @@ class DepthVideo:
             self.dino_feats_resize = torch.zeros(buffer, n_features, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float16).share_memory_()
             self.uncertainties_inv = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             self.mapping_uncertainties_inv = torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
+            self.geom_uncertainty_weights = -1.0 * torch.ones(buffer, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             init_buf = max(32, int(cfg['tracking'].get('warmup', 12)) + 8)
             self.init_sce_residual = torch.zeros(init_buf, ht//self.down_scale, wd//self.down_scale, device=self.device, dtype=torch.float).share_memory_()
             self._uncertainty_initialized = torch.zeros(buffer, dtype=torch.bool).share_memory_()
@@ -125,6 +128,22 @@ class DepthVideo:
         else:
             self.dino_feats = None
             self.dino_feats_resize = None
+
+    @property
+    def is_initialized(self) -> bool:
+        return bool(self._is_initialized.value)
+
+    @is_initialized.setter
+    def is_initialized(self, val: bool) -> None:
+        self._is_initialized.value = 1 if val else 0
+
+    @property
+    def is_initialized_fully(self) -> bool:
+        return bool(self._is_initialized_fully.value)
+
+    @is_initialized_fully.setter
+    def is_initialized_fully(self, val: bool) -> None:
+        self._is_initialized_fully.value = 1 if val else 0
 
     def get_lock(self):
         return self.counter.get_lock()
@@ -190,6 +209,8 @@ class DepthVideo:
             self.dino_feats_resize[index] = feat_resized.to(dtype=torch.float16)
             if hasattr(self, '_uncertainty_initialized'):
                 self._uncertainty_initialized[index] = False
+            if hasattr(self, 'geom_uncertainty_weights'):
+                self.geom_uncertainty_weights[index] = -1.0
 
     def __setitem__(self, index, item):
         with self.get_lock():
@@ -650,6 +671,8 @@ class DepthVideo:
                                         u_adj = (torch.clamp(u_eval, min=0.1) - 0.1) * data_rate + 0.1
                                         w_uncers = torch.clamp(0.5 / (u_adj ** 2 + 1e-6), min=0.01, max=1.0)
                                         self.uncertainties_inv[unique_srcs] = w_uncers
+                                        if hasattr(self, 'geom_uncertainty_weights'):
+                                            self.geom_uncertainty_weights[unique_srcs] = w_uncers
 
 
     def get_depth_scale_and_shift(self,index, mono_depth:torch.Tensor, est_depth:torch.Tensor, weights:torch.Tensor):
