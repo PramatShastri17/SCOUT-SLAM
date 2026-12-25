@@ -57,6 +57,16 @@ def _safe_rotmat_to_quat(R: torch.Tensor) -> torch.Tensor:
     return F.normalize(q, p=2, dim=-1, eps=1e-6)
 
 
+def _quat_to_normal(q: torch.Tensor) -> torch.Tensor:
+    """Map unit [..., 4] (w, x, y, z) quaternions to surfel world normals R(q) @ [0, 0, -1]^T."""
+    q_u = F.normalize(q, p=2, dim=-1, eps=1e-6)
+    w, x, y, z = q_u[..., 0], q_u[..., 1], q_u[..., 2], q_u[..., 3]
+    nx = -2.0 * (x * z + w * y)
+    ny = -2.0 * (y * z - w * x)
+    nz = -1.0 + 2.0 * (x * x + y * y)
+    return F.normalize(torch.stack([nx, ny, nz], dim=-1), p=2, dim=-1, eps=1e-6)
+
+
 class OctreeFeatureMap:
     """Unbounded Multi-Resolution 3D Feature & Free-Space Sparse Octree + S^2 Sky Shell."""
 
@@ -219,10 +229,15 @@ class OctreeFeatureMap:
             return
         self.log_odds.data.clamp_(self.min_log_odds, self.max_log_odds)
         delta_v = self.base_voxel_size * torch.pow(2.0, self.anchor_level.float()).unsqueeze(-1)
-        min_mult = 0.30 if refine_mode else 0.45
-        min_s = torch.log(torch.clamp(min_mult * delta_v, min=1e-5))
-        max_s = torch.log(torch.clamp(1.50 * delta_v, min=1e-4))
-        self._scaling.data.clamp_(min=min_s, max=max_s)
+        # Keep tangent axes (s_x, s_y) able to shrink onto fine edges/corners while keeping
+        # the surfel normal axis (s_z) strictly flat (also 2DGS-compatible, where s_xy are tangent).
+        min_xy_mult = 0.10 if refine_mode else 0.12
+        min_xy = torch.log(torch.clamp(min_xy_mult * delta_v, min=1e-5))
+        max_xy = torch.log(torch.clamp(1.50 * delta_v, min=1e-4))
+        min_z = torch.log(torch.clamp(0.05 * delta_v, min=1e-5))
+        max_z = torch.log(torch.clamp(0.25 * delta_v, min=1e-4))
+        self._scaling.data[:, :2].clamp_(min=min_xy, max=max_xy)
+        self._scaling.data[:, 2:3].clamp_(min=min_z, max=max_z)
         if xyz_anchor is not None and xyz_anchor.shape == self._xyz.shape:
             max_disp = 1.50 * delta_v
             self._xyz.data.copy_(torch.clamp(self._xyz.data, xyz_anchor - max_disp, xyz_anchor + max_disp))
@@ -445,8 +460,20 @@ class OctreeFeatureMap:
 
         cand_idx = torch.where(cand_mask)[0]
         p_keys = self._encode_keys(self._xyz.detach()[cand_idx], self.anchor_level[cand_idx] + 1)
-        _, inv_p, cnt_p = torch.unique(p_keys, sorted=True, return_inverse=True, return_counts=True)
-        merge_grp = cnt_p >= self.coarsen_min_siblings
+        uniq_p, inv_p, cnt_p = torch.unique(p_keys, sorted=True, return_inverse=True, return_counts=True)
+
+        # Preserve sharp corners & fine 3D edges: only coarsen sibling groups that are nearly coplanar
+        cand_normals = _quat_to_normal(self.get_rotation.detach()[cand_idx])
+        cand_w = self.weight_sum[cand_idx].clamp_min(1e-4)
+        n_grp = uniq_p.shape[0]
+        n_sum = torch.zeros((n_grp, 3), dtype=torch.float32, device=self.device).index_add_(
+            0, inv_p, cand_normals * cand_w
+        )
+        w_sum = torch.zeros((n_grp, 1), dtype=torch.float32, device=self.device).index_add_(
+            0, inv_p, cand_w
+        )
+        coherence = n_sum.norm(dim=-1) / w_sum.squeeze(-1).clamp_min(1e-6)
+        merge_grp = (cnt_p >= self.coarsen_min_siblings) & (coherence >= 0.92)
         if not merge_grp.any():
             return f_dc_work
 
@@ -496,7 +523,7 @@ class OctreeFeatureMap:
         lvl_g = uniq_m >> 57
         delta_g = self.base_voxel_size * torch.pow(2.0, lvl_g.float()).unsqueeze(-1)
         scale_g = torch.log(
-            torch.clamp(torch.cat([1.15 * delta_g, 1.15 * delta_g, 0.25 * delta_g], dim=-1), min=1e-6)
+            torch.clamp(torch.cat([1.15 * delta_g, 1.15 * delta_g, 0.15 * delta_g], dim=-1), min=1e-6)
         )
         lo_g = torch.clamp(
             torch.zeros((G, 1), dtype=torch.float32, device=self.device).index_add_(
@@ -693,22 +720,60 @@ class OctreeFeatureMap:
         )
         P_pad = F.pad(P_cam.permute(2, 0, 1).unsqueeze(0), (1, 1, 1, 1), mode="replicate").squeeze(0).permute(1, 2, 0)
         d_pad = F.pad(depth.unsqueeze(0).unsqueeze(0), (1, 1, 1, 1), mode="replicate").squeeze(0).squeeze(0)
-        dP_du = P_pad[1:-1, 2:] - P_pad[1:-1, :-2]
-        dP_dv = P_pad[2:, 1:-1] - P_pad[:-2, 1:-1]
+        P_c = P_pad[1:-1, 1:-1]
+        d_c = d_pad[1:-1, 1:-1]
+
+        # One-sided minimum-jump finite differences preserve true normals right up to corners & edges
+        # instead of differentiating across depth jumps or snapping edge pixels to [0, 0, -1] billboards.
+        dP_uL = P_c - P_pad[1:-1, :-2]
+        dP_uR = P_pad[1:-1, 2:] - P_c
+        dP_vU = P_c - P_pad[:-2, 1:-1]
+        dP_vD = P_pad[2:, 1:-1] - P_c
+
+        jump_uL = torch.abs(d_c - d_pad[1:-1, :-2])
+        jump_uR = torch.abs(d_pad[1:-1, 2:] - d_c)
+        jump_vU = torch.abs(d_c - d_pad[:-2, 1:-1])
+        jump_vD = torch.abs(d_pad[2:, 1:-1] - d_c)
+
+        ok_uL = (d_pad[1:-1, :-2] > 0.1) & (jump_uL < 0.15 * d_c)
+        ok_uR = (d_pad[1:-1, 2:] > 0.1) & (jump_uR < 0.15 * d_c)
+        ok_vU = (d_pad[:-2, 1:-1] > 0.1) & (jump_vU < 0.15 * d_c)
+        ok_vD = (d_pad[2:, 1:-1] > 0.1) & (jump_vD < 0.15 * d_c)
+
+        dP_du = torch.where(
+            (ok_uL & ok_uR).unsqueeze(-1),
+            0.5 * (dP_uL + dP_uR),
+            torch.where((jump_uL <= jump_uR).unsqueeze(-1), dP_uL, dP_uR),
+        )
+        dP_dv = torch.where(
+            (ok_vU & ok_vD).unsqueeze(-1),
+            0.5 * (dP_vU + dP_vD),
+            torch.where((jump_vU <= jump_vD).unsqueeze(-1), dP_vU, dP_vD),
+        )
         n_raw = torch.linalg.cross(dP_dv, dP_du, dim=-1)
         n_raw = torch.where(n_raw[..., 2:3] > 0.0, -n_raw, n_raw)
         n_norm = n_raw.norm(dim=-1, keepdim=True)
-        valid_n = (
-            (d_pad[1:-1, 2:] > 0.1)
-            & (d_pad[1:-1, :-2] > 0.1)
-            & (d_pad[2:, 1:-1] > 0.1)
-            & (d_pad[:-2, 1:-1] > 0.1)
-            & (torch.abs(d_pad[1:-1, 2:] - d_pad[1:-1, :-2]) < 0.25 * depth)
-            & (torch.abs(d_pad[2:, 1:-1] - d_pad[:-2, 1:-1]) < 0.25 * depth)
-            & (n_norm.squeeze(-1) > 1e-7)
-        )
+        valid_n = (ok_uL | ok_uR) & (ok_vU | ok_vD) & (n_norm.squeeze(-1) > 1e-7)
         fallback_n = torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32, device=self.device)
         normals_cam = torch.where(valid_n.unsqueeze(-1), n_raw / n_norm.clamp_min(1e-7), fallback_n)
+
+        # Detect geometric creases / corners / fine edges (normal bend > ~28 deg or depth curvature spike)
+        n_pad = F.pad(
+            normals_cam.permute(2, 0, 1).unsqueeze(0), (1, 1, 1, 1), mode="replicate"
+        ).squeeze(0).permute(1, 2, 0)
+        min_nb_cos = torch.minimum(
+            torch.minimum(
+                (normals_cam * n_pad[1:-1, :-2]).sum(dim=-1),
+                (normals_cam * n_pad[1:-1, 2:]).sum(dim=-1),
+            ),
+            torch.minimum(
+                (normals_cam * n_pad[:-2, 1:-1]).sum(dim=-1),
+                (normals_cam * n_pad[2:, 1:-1]).sum(dim=-1),
+            ),
+        )
+        curv_u = torch.abs(d_pad[1:-1, 2:] + d_pad[1:-1, :-2] - 2.0 * d_c)
+        curv_v = torch.abs(d_pad[2:, 1:-1] + d_pad[:-2, 1:-1] - 2.0 * d_c)
+        is_crease_map = (min_nb_cos < 0.88) | (curv_u > 0.04 * d_c) | (curv_v > 0.04 * d_c)
 
         stride_mask = torch.zeros((H, W), dtype=torch.bool, device=self.device)
         stride_mask[:: self.pixel_stride, :: self.pixel_stride] = True
@@ -734,11 +799,11 @@ class OctreeFeatureMap:
 
         focal = max(math.sqrt(float(viewpoint.fx) * float(viewpoint.fy)), 1e-6)
         delta_p = p_local[:, 2] / focal
-        level_s = torch.clamp(
-            torch.floor(torch.log2(torch.clamp(1.5 * delta_p / self.base_voxel_size, min=1e-6))).to(torch.int64),
-            0,
-            self.num_levels - 1,
+        base_lvl = torch.floor(torch.log2(torch.clamp(1.0 * delta_p / self.base_voxel_size, min=1e-6))).to(
+            torch.int64
         )
+        crease_s = is_crease_map[v_s, u_s].to(torch.int64)
+        level_s = torch.clamp(base_lvl - crease_s, 0, self.num_levels - 1)
         keys_s = self._encode_keys(x_world, level_s)
 
         # Within-frame deduplication by sorted unique octree keys
@@ -777,16 +842,27 @@ class OctreeFeatureMap:
         )
         level_u = uniq_keys >> 57
 
-        # Match against sorted self.keys via searchsorted
+        # Match against sorted self.keys via searchsorted, gating cross-frame fusion by normal
+        # compatibility so orthogonal walls meeting at a corner never average into a 45-deg blob.
         M_cur = self.keys.shape[0]
         if M_cur > 0:
             idx = torch.searchsorted(self.keys, uniq_keys)
             idx_c = torch.clamp(idx, 0, M_cur - 1)
-            matched = (idx < M_cur) & (self.keys[idx_c] == uniq_keys)
+            key_hit = (idx < M_cur) & (self.keys[idx_c] == uniq_keys)
         else:
             idx_c = torch.empty((0,), dtype=torch.int64, device=self.device)
-            matched = torch.zeros(K, dtype=torch.bool, device=self.device)
+            key_hit = torch.zeros(K, dtype=torch.bool, device=self.device)
 
+        conflict = torch.zeros(K, dtype=torch.bool, device=self.device)
+        if key_hit.any():
+            hit_dst = idx_c[key_hit]
+            n_old = _quat_to_normal(self.get_rotation.detach()[hit_dst])
+            n_new = _quat_to_normal(rot_world_u[key_hit])
+            normal_ok = (n_old * n_new).sum(dim=-1) >= 0.55
+            conflict_idx = torch.where(key_hit)[0][~normal_ok]
+            conflict[conflict_idx] = True
+
+        matched = key_hit & (~conflict)
         if matched.any():
             dst = idx_c[matched]
             w_m = w_mean[matched].unsqueeze(-1)
@@ -797,15 +873,25 @@ class OctreeFeatureMap:
                 lo_work[dst] + w_m * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds
             )
             self.log_odds = lo_work
-            # Gently refine early anchor positions toward the multi-view weighted average
-            xyz_work = self._xyz.detach().clone()
+            # Gently refine early anchor positions & orientations toward multi-view consensus
             settle = W_old.squeeze(-1) < 6.0
             if settle.any():
                 dst_s = dst[settle]
-                xyz_work[dst_s] = (
-                    W_old[settle] * xyz_work[dst_s] + w_m[settle] * x_world_u[matched][settle]
-                ) / W_new[settle].clamp_min(1e-6)
+                w_old_s = W_old[settle]
+                w_m_s = w_m[settle]
+                w_new_s = W_new[settle].clamp_min(1e-6)
+
+                xyz_work = self._xyz.detach().clone()
+                xyz_work[dst_s] = (w_old_s * xyz_work[dst_s] + w_m_s * x_world_u[matched][settle]) / w_new_s
                 self._xyz = xyz_work
+
+                rot_work = self.get_rotation.detach().clone()
+                rot_inc = rot_world_u[matched][settle]
+                sign_r = torch.where((rot_work[dst_s] * rot_inc).sum(dim=-1, keepdim=True) < 0.0, -1.0, 1.0)
+                rot_work[dst_s] = F.normalize(
+                    w_old_s * rot_work[dst_s] + w_m_s * (rot_inc * sign_r), p=2, dim=-1, eps=1e-6
+                )
+                self._rotation = rot_work
             self.feat_16[dst] = F.normalize(
                 W_old * self.feat_16[dst] + w_m * feat_u[matched], p=2, dim=-1, eps=1e-6
             )
@@ -816,38 +902,82 @@ class OctreeFeatureMap:
             self.weight_sum[dst] = torch.clamp(W_new, max=20.0)
             self.n_obs[dst] = self.n_obs[dst] + 1
 
-        unm = ~matched
-        n_inserted = int(unm.sum().item())
+        # Subdivide normal-conflicted corner voxels 1 octave finer when level > 0
+        unm = ~key_hit
+        sub_mask = conflict & (level_u > 0)
+        ins_keys = uniq_keys[unm]
+        ins_lvl = level_u[unm]
+        ins_w = w_mean[unm]
+        ins_rgb = rgb_u[unm]
+        ins_xyz = x_world_u[unm]
+        ins_rot = rot_world_u[unm]
+        ins_feat = feat_u[unm]
+        ins_ploc = pos_local_u[unm]
+        ins_rloc = rot_local_u[unm]
+
+        if sub_mask.any():
+            sub_lvl = level_u[sub_mask] - 1
+            sub_keys = self._encode_keys(x_world_u[sub_mask], sub_lvl)
+            # Keep only child keys not already present in self.keys or ins_keys
+            valid_sub = torch.ones(sub_keys.shape[0], dtype=torch.bool, device=self.device)
+            if self.keys.shape[0] > 0:
+                s_idx = torch.searchsorted(self.keys, sub_keys)
+                s_idx_c = torch.clamp(s_idx, 0, self.keys.shape[0] - 1)
+                valid_sub &= ~((s_idx < self.keys.shape[0]) & (self.keys[s_idx_c] == sub_keys))
+            if ins_keys.shape[0] > 0:
+                i_idx = torch.searchsorted(ins_keys, sub_keys)
+                i_idx_c = torch.clamp(i_idx, 0, ins_keys.shape[0] - 1)
+                valid_sub &= ~((i_idx < ins_keys.shape[0]) & (ins_keys[i_idx_c] == sub_keys))
+            if valid_sub.any():
+                sk = sub_keys[valid_sub]
+                # Deduplicate within sk (preserve first representative)
+                sk_ord = torch.argsort(sk)
+                sk_sorted = sk[sk_ord]
+                uniq_first = torch.ones(sk_sorted.shape[0], dtype=torch.bool, device=self.device)
+                if sk_sorted.shape[0] > 1:
+                    uniq_first[1:] = sk_sorted[1:] != sk_sorted[:-1]
+                pick = torch.where(sub_mask)[0][valid_sub][sk_ord[uniq_first]]
+                ins_keys = torch.cat([ins_keys, sk_sorted[uniq_first]], dim=0)
+                ins_lvl = torch.cat([ins_lvl, level_u[pick] - 1], dim=0)
+                ins_w = torch.cat([ins_w, w_mean[pick]], dim=0)
+                ins_rgb = torch.cat([ins_rgb, rgb_u[pick]], dim=0)
+                ins_xyz = torch.cat([ins_xyz, x_world_u[pick]], dim=0)
+                ins_rot = torch.cat([ins_rot, rot_world_u[pick]], dim=0)
+                ins_feat = torch.cat([ins_feat, feat_u[pick]], dim=0)
+                ins_ploc = torch.cat([ins_ploc, pos_local_u[pick]], dim=0)
+                ins_rloc = torch.cat([ins_rloc, rot_local_u[pick]], dim=0)
+
+        n_inserted = int(ins_keys.shape[0])
         if n_inserted > 0:
-            lvl_new = level_u[unm]
+            lvl_new = ins_lvl
             delta_v = self.base_voxel_size * torch.pow(2.0, lvl_new.float()).unsqueeze(-1)
             scales_new = torch.log(
-                torch.clamp(torch.cat([1.10 * delta_v, 1.10 * delta_v, 0.25 * delta_v], dim=-1), min=1e-6)
+                torch.clamp(torch.cat([1.10 * delta_v, 1.10 * delta_v, 0.15 * delta_v], dim=-1), min=1e-6)
             )
-            w_new = w_mean[unm].unsqueeze(-1)
+            w_new = ins_w.unsqueeze(-1)
             # Start init anchors at opacity=0.5 (logit=0) so multi-view photometric consensus cleanly
             # separates static walls (opacity->0.95) from Frame-0 moving actors (opacity->0).
             if init_mode:
                 lo_new = torch.zeros_like(w_new)
             else:
                 lo_new = torch.clamp(0.4 + w_new * self.hit_log_odds, min=self.min_log_odds, max=self.max_log_odds)
-            fdc_new = RGB2SH(rgb_u[unm]).unsqueeze(1)
+            fdc_new = RGB2SH(ins_rgb).unsqueeze(1)
 
-            self.keys = torch.cat([self.keys, uniq_keys[unm]], dim=0)
-            self._xyz = torch.cat([self._xyz.detach(), x_world_u[unm]], dim=0)
-            self._rotation = torch.cat([self._rotation.detach(), rot_world_u[unm]], dim=0)
+            self.keys = torch.cat([self.keys, ins_keys], dim=0)
+            self._xyz = torch.cat([self._xyz.detach(), ins_xyz], dim=0)
+            self._rotation = torch.cat([self._rotation.detach(), ins_rot], dim=0)
             self._scaling = torch.cat([self._scaling.detach(), scales_new], dim=0)
             self.log_odds = torch.cat([self.log_odds.detach(), lo_new], dim=0)
             f_dc_work = torch.cat([f_dc_work, fdc_new], dim=0)
-            self.feat_16 = torch.cat([self.feat_16, feat_u[unm]], dim=0)
+            self.feat_16 = torch.cat([self.feat_16, ins_feat], dim=0)
             self.weight_sum = torch.cat([self.weight_sum, w_new], dim=0)
             self.anchor_kf_id = torch.cat(
                 [self.anchor_kf_id, torch.full((n_inserted,), int(kf_id), dtype=torch.int32, device=self.device)],
                 dim=0,
             )
             self.anchor_level = torch.cat([self.anchor_level, lvl_new], dim=0)
-            self.pos_local = torch.cat([self.pos_local, pos_local_u[unm]], dim=0)
-            self.rot_local = torch.cat([self.rot_local, rot_local_u[unm]], dim=0)
+            self.pos_local = torch.cat([self.pos_local, ins_ploc], dim=0)
+            self.rot_local = torch.cat([self.rot_local, ins_rloc], dim=0)
             self.n_obs = torch.cat(
                 [self.n_obs, torch.ones((n_inserted,), dtype=torch.int32, device=self.device)], dim=0
             )
